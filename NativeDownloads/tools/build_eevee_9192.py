@@ -75,6 +75,8 @@ def main():
         if "Payload/Spotify.app/Frameworks/EeveeSpotify.dylib" not in archive.namelist():
             raise RuntimeError("Expected EeveeSpotify's EeveeSpotify.dylib")
         eevee_bytes = eevee.read_bytes() if eevee else archive.read("Payload/Spotify.app/Frameworks/EeveeSpotify.dylib")
+        if b"EeveePixieUpdateArtistDownloads" not in eevee_bytes:
+            raise RuntimeError("The bundled EeveeSpotify lacks the Pixie artist controls")
 
     patched, audio = patch_audio_imports(native)
     patched, limits = patch_limits(patched)
@@ -120,7 +122,8 @@ def main():
         with ZipFile(source) as original:
             changed = [item.filename for item in original.infolist()
                        if original.read(item.filename) != check.read(item.filename)]
-            if set(changed) != {executable, "Payload/Spotify.app/Frameworks/EeveeSpotify.dylib"}:
+            allowed_changed = {executable, "Payload/Spotify.app/Frameworks/EeveeSpotify.dylib"}
+            if executable not in changed or not set(changed).issubset(allowed_changed):
                 raise RuntimeError(f"Unexpected changed IPA entries: {changed}")
             plugins = {name: hashlib.sha256(check.read(name)).hexdigest()
                        for name in original.namelist() if name.endswith('.dylib') and 'EeveeSpotify' not in name}

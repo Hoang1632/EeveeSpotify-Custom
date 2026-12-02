@@ -171,14 +171,31 @@ jobs:
           export PIXIE_TARGET="targets/spotify-$SPOT_VERSION.json"
           python3 NativeDownloads/tools/port/regenerate_headers.py
           python3 NativeDownloads/tools/validate_eevee_9192.py
-          EEVEE_DYLIB=$(find "$RUNNER_TEMP/deb-extract" -name 'EeveeSpotify.dylib' | head -1)
           PIXIE_OUT="$RUNNER_TEMP/pixie/$(basename "$OUT_IPA")"
           mkdir -p "$(dirname "$PIXIE_OUT")"
+          # Do NOT pass --eevee-dylib from deb-extract here: cyan already injected
+          # the freshly built EeveeSpotify.dylib into $OUT_IPA and rewrote its
+          # jailbreak load paths (/var/jb/...) to @rpath for sideloading. Passing
+          # the raw .deb dylib overwrites cyan's patched copy and prevents iOS from
+          # loading EeveeSpotify on non-jailbroken devices.
           python3 NativeDownloads/tools/build_eevee_9192.py "$OUT_IPA" \
-              --eevee-dylib "$EEVEE_DYLIB" --output "$PIXIE_OUT" > "$RUNNER_TEMP/pixie-report.json"
+              --output "$PIXIE_OUT" > "$RUNNER_TEMP/pixie-report.json"
           mv -f "$PIXIE_OUT" "$OUT_IPA"
           unzip -l "$OUT_IPA" | grep SpotifyAudioProbe.dylib \
               || { echo "::error::SpotifyAudioProbe.dylib missing from IPA"; exit 1; }
+          VERIFY_DIR="$RUNNER_TEMP/verify-macho"
+          rm -rf "$VERIFY_DIR"; mkdir -p "$VERIFY_DIR"
+          unzip -qo "$OUT_IPA" "Payload/Spotify.app/Spotify" "Payload/Spotify.app/Frameworks/EeveeSpotify.dylib" -d "$VERIFY_DIR"
+          echo "=== Spotify load commands ==="
+          otool -L "$VERIFY_DIR/Payload/Spotify.app/Spotify"
+          echo "=== EeveeSpotify.dylib load commands ==="
+          otool -L "$VERIFY_DIR/Payload/Spotify.app/Frameworks/EeveeSpotify.dylib"
+          otool -L "$VERIFY_DIR/Payload/Spotify.app/Spotify" | grep -q "EeveeSpotify.dylib" \
+              || { echo "::error::Spotify binary does not reference EeveeSpotify.dylib"; exit 1; }
+          if otool -L "$VERIFY_DIR/Payload/Spotify.app/Frameworks/EeveeSpotify.dylib" | grep -Eq "/var/jb/|/Library/Frameworks/(CydiaSubstrate|Orion)"; then
+              echo "::error::EeveeSpotify.dylib still contains unpatched jailbreak paths!"
+              exit 1
+          fi
           echo "Pixie companion bundled: Payload/Spotify.app/Frameworks/SpotifyAudioProbe.dylib"
 
       - name: Inject OpeninSafariSpotify extension into IPA PlugIns

@@ -1,0 +1,247 @@
+#import "Localization.h"
+#import "TrackExport.h"
+#import "ExportArtwork.h"
+#import "SupportLogExporter.h"
+#import "DownloadCompatibility.h"
+#import "OfflineDevices.h"
+#import <UIKit/UIKit.h>
+#import <AVFAudio/AVFAudio.h>
+#import <dlfcn.h>
+#import "OfflineFlags.h"
+#import "TrackDownload.h"
+#import "OfflineConfig.h"
+#import "NativeOffline.h"
+#import "TrackJournal.h"
+#import "AudioProbeUI.h"
+#import "Diagnostics.h"
+#import "DiagnosticTrace.h"
+#import "TracePlatform.h"
+#import "NativeKeyTrace.h"
+#import "PlayerTrace.h"
+#import "NativeErrorLog.h"
+#import "BuildIdentity.h"
+#import "ProcessScope.h"
+#if SAP_JAILBREAK
+#import "JailbreakSupport.h"
+#endif
+
+static NSURL *SAPDocuments(void) {
+    return [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+}
+
+static UIViewController *SAPTopController(void) {
+    UIWindow *window = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *candidate in ((UIWindowScene *)scene).windows)
+            if (candidate.isKeyWindow && candidate.windowLevel == UIWindowLevelNormal) window = candidate;
+    }
+    UIViewController *controller = window.rootViewController;
+    while (controller) {
+        if (controller.presentedViewController && !controller.presentedViewController.isBeingDismissed) controller = controller.presentedViewController;
+        else if ([controller isKindOfClass:UINavigationController.class]) controller = ((UINavigationController *)controller).visibleViewController;
+        else if ([controller isKindOfClass:UITabBarController.class]) controller = ((UITabBarController *)controller).selectedViewController;
+        else break;
+    }
+    return controller;
+}
+
+static void SAPPresent(UIViewController *modal) {
+    UIViewController *host = SAPTopController();
+    id<UIViewControllerTransitionCoordinator> transition = host.transitionCoordinator;
+    if (transition) {
+        BOOL registered = [transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            dispatch_async(dispatch_get_main_queue(), ^{ SAPPresent(modal); });
+        }];
+        if (registered) return;
+    }
+    [host presentViewController:modal animated:YES completion:nil];
+}
+
+static void SAPMessage(NSString *message) {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SAPLocalized(@"pixie_download_manager") message:message ? SAPLocalized(message) : nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){[NSNotificationCenter.defaultCenter postNotificationName:@"SAPDownloadSettingsChanged" object:nil];}]];
+    SAPPresent(alert);
+}
+
+static __weak UIAlertController *SAPDownloadAlert;
+static void SAPDownloadMessage(NSString *message) {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    UIAlertController *current = SAPDownloadAlert;
+    if (current && !current.isBeingDismissed) { current.message = message; return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:SAPLocalized(@"download_current_track") message:message ? SAPLocalized(message) : nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"ok") style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){[NSNotificationCenter.defaultCenter postNotificationName:@"SAPDownloadSettingsChanged" object:nil];}]];
+    SAPDownloadAlert = alert;
+    SAPPresent(alert);
+}
+
+static void SAPShareItems(NSArray *items) {
+    if (!items.count) return;
+    UIViewController *controller = SAPTopController();
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    share.popoverPresentationController.sourceView = controller.view;
+    share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(controller.view.bounds), CGRectGetMidY(controller.view.bounds), 1, 1);
+    SAPPresent(share);
+}
+
+static void SAPShare(NSURL *url) {
+    if (!url) return;
+    UIViewController *controller = SAPTopController();
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    share.popoverPresentationController.sourceView = controller.view;
+    share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(controller.view.bounds), CGRectGetMidY(controller.view.bounds), 1, 1);
+    SAPPresent(share);
+}
+
+@implementation SAPSettingsActions
++ (NSDictionary *)snapshot {
+    NSMutableDictionary *value=[@{@"diagnostics_enabled":@(SAPDiagnosticsEnabled()),
+        @"diagnostics":SAPLocalized(@"diagnostics_are_off_enable_diagnostics_to"),
+        @"journal_summary":SAPLocalized(@"diagnostics_are_off_the_log_is"),
+        @"download_active":@(SAPTrackDownloadActive()),@"key_request_mode":SAPKeyRequestModeReport()}mutableCopy];
+#if SAP_JAILBREAK
+    value[@"jailbreak_bootstrap"]=SAPJailbreakSupportReport();
+#endif
+    return value;
+}
++ (NSDictionary *)snapshotForDetails:(BOOL)journal {
+    if(!SAPDiagnosticsEnabled())return [self snapshot];
+    if(!journal)return SAPCompleteDiagnosticSnapshot([self diagnosticSnapshot]);
+    NSMutableDictionary *value=[[self snapshot]mutableCopy];value[@"journal_summary"]=SAPJournalSummaryText();return value;
+}
++ (void)loadDetails:(BOOL)journal completion:(void (^)(NSDictionary *))completion {
+    if(!SAPDiagnosticsEnabled()){if(completion)completion([self snapshot]);return;}
+    // Native/UI objects are read on the calling main thread; only immutable
+    // values and the journal's own snapshot cross to the report queue.
+    NSDictionary *native=journal?[self snapshot]:[self diagnosticSnapshot];
+    dispatch_async(SAPReportQueue(),^{
+        NSDictionary *value;
+        if(journal){NSMutableDictionary *copy=[native mutableCopy];copy[@"journal_summary"]=SAPJournalSummaryForReport(SAPJournalReport());value=copy;}
+        else value=SAPCompleteDiagnosticSnapshot(native);
+        dispatch_async(dispatch_get_main_queue(),^{if(completion)completion(value);});
+    });
+}
++ (NSDictionary *)diagnosticSnapshot {
+    NSDictionary *report = @{
+        @"probe_version": @91,@"pixie_build":@SAP_BUILD_LABEL,@"audio_export":SAPTrackExportReport(),@"pixie_revision":@SAP_BUILD_REVISION,
+        @"diagnostics_enabled":@(SAPDiagnosticsEnabled()),
+        @"offline_flags":SAPOfflineFlagsReport(), @"offline_config":SAPOfflineConfigReport(),
+        @"key_request_mode":SAPKeyRequestModeReport(),@"compatibility_check":SAPDownloadCompatibilityReport(),
+        @"trace_coverage":SAPTraceReport(),@"native_key_trace":SAPNativeKeyTraceReport(),@"settings_integration":SAPDownloadSettingsInstallReport()
+    };
+#if SAP_JAILBREAK
+    NSMutableDictionary *withBootstrap=[report mutableCopy];withBootstrap[@"jailbreak_bootstrap"]=SAPJailbreakSupportReport();report=withBootstrap;
+#endif
+    NSString *message=SAPDiagnosticsEnabled()?SAPLocalized(@"download_diagnostics_are_enabled"):SAPLocalized(@"diagnostics_are_off_retained_observations_may");
+    return @{ @"report":report, @"diagnostics":message, @"journal_summary":@"",
+        @"download_active":@(SAPTrackDownloadActive()), @"key_request_mode":SAPKeyRequestModeReport() };
+}
++ (void)setKeyRequestMode:(NSInteger)mode completion:(void (^)(BOOL,NSString *))completion {
+    SAPSetKeyRequestMode(mode,completion);
+}
++ (void)refreshDownloadCompatibility:(void (^)(NSDictionary *))completion {
+    SAPRefreshDownloadCompatibility(completion);
+}
++ (void)previewOfflineDeviceSlots:(void (^)(NSDictionary *,NSString *))completion {SAPPreviewOfflineDeviceSlots(completion);}
++ (void)releaseOfflineDeviceSlots:(NSString *)planID cacheIDs:(NSArray *)cacheIDs completion:(void (^)(NSDictionary *,NSString *))completion {SAPReleaseOfflineDeviceSlots(planID,cacheIDs,completion);}
++ (void)enableOfflineOnCurrentDevice:(void (^)(NSDictionary *,NSString *))completion {SAPEnableOfflineOnCurrentDevice(completion);}
++ (void)perform:(SAPSettingsAction)action {
+    if(!SAPTraceIsActive()){[self performObserved:action];return;}
+    SAPTraceID operation=SAPTraceBegin(@"settings_action",@"pixie_ui",@{@"action_number":@(action)});
+    SAPTraceWithOperation(operation,^{[self performObserved:action];});
+    SAP_TRACE("ui","action_handler_returned",operation,@{@"action_number":@(action),@"asynchronous_completion_proven":@NO});
+}
++ (void)performObserved:(SAPSettingsAction)action {
+#if SAP_JAILBREAK
+    NSDictionary *startup=SAPJailbreakSupportReport();
+    if((action==SAPSettingsDownload||action==SAPSettingsDownloadAlbum)&&![startup[@"native_patches_ready"]boolValue]) {
+        SAPMessage([NSString stringWithFormat:SAPLocalized(@"pixie_downloads_could_not_initialize_this"),startup[@"reason"],startup[@"detected_spotify_version"]]);return;
+    }
+#endif
+    switch(action) {
+        case SAPSettingsExportTrackAudio:
+        case SAPSettingsExportAlbumAudio: {
+            UIAlertController *progress=[UIAlertController alertControllerWithTitle:SAPLocalized(@"audio_export") message:SAPLocalized(@"preparing_audio_export_large_albums_may") preferredStyle:UIAlertControllerStyleAlert];
+            [progress addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){SAPCancelAudioExport();}]];
+            SAPDownloadAlert=progress;SAPPresent(progress);
+            __weak UIAlertController *exportProgress=progress;
+            SAPExportCurrentAudioWithKeyRefresh(action==SAPSettingsExportAlbumAudio,^(NSString *text){
+                UIAlertController *progress=exportProgress;
+                if(progress.presentingViewController && !progress.isBeingDismissed)progress.message=SAPLocalized(text);
+            },^(NSUInteger count,void (^decide)(BOOL)){
+                UIAlertController *progress=exportProgress;
+                void (^ask)(void)=^{
+                    NSString *body=[NSString stringWithFormat:SAPLocalized(@"complete_audio_could_not_be_read"),(unsigned long)count];
+                    UIAlertController *confirm=[UIAlertController alertControllerWithTitle:SAPLocalized(@"download_track_again") message:body preferredStyle:UIAlertControllerStyleAlert];
+                    [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"yes_2") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+                        SAPDownloadAlert=progress;SAPPresent(progress);
+                        decide(YES);
+                    }]];
+                    [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"no_2") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){decide(NO);}]];
+                    [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){decide(NO);}]];
+                    SAPPresent(confirm);
+                };
+                if(progress.presentingViewController){[progress dismissViewControllerAnimated:YES completion:ask];}else ask();
+            },^(NSArray<NSURL *> *files,NSString *error){
+                BOOL cancelled=[error isEqualToString:@"audio_export_cancelled"];
+                void (^show)(void)=^{if(cancelled)return;if(files.count){SAPPrepareAudioExportShareItems(files,action==SAPSettingsExportAlbumAudio,^(NSArray *items,NSString *shareError){if(items.count)SAPShareItems(items);else SAPMessage(shareError?:SAPLocalized(@"could_not_prepare_the_album_folder"));});}else SAPMessage(error?:SAPLocalized(@"no_audio_files_were_exported"));};
+                UIAlertController *progress=exportProgress;
+                if(progress.presentingViewController){if(SAPDownloadAlert==progress)SAPDownloadAlert=nil;[progress dismissViewControllerAnimated:YES completion:show];}else show();
+            });break;
+        }
+
+        case SAPSettingsDownload: SAPDownloadCurrentTrack(^(NSString *text){SAPDownloadMessage(text);});break;
+        case SAPSettingsDownloadAlbum: SAPDownloadCurrentAlbum(^(NSString *text){SAPDownloadMessage(text);});break;
+        case SAPSettingsVerify: SAPVerifyCurrentTrack(^(NSString *text){SAPDownloadMessage(text);});break;
+        case SAPSettingsCancelDownload: SAPCancelTrackDownload();break;
+        case SAPSettingsRefreshJournal: SAPJournalRefresh(@"settings");break;
+        case SAPSettingsExportJournal: {
+            dispatch_async(SAPReportQueue(),^{
+                NSDictionary *report=SAPJournalReport();NSMutableArray *items=[NSMutableArray array];
+                NSURL *table=SAPJournalWriteTableSnapshot(report);if(table)[items addObject:table];
+                NSURL *json=SAPJournalWriteReportSnapshot(report);if(json)[items addObject:json];
+                NSURL *log=[SAPDocuments() URLByAppendingPathComponent:report[@"log_file"]?:@"SpotifyAudioProbeJournal.log"];
+                if([NSFileManager.defaultManager fileExistsAtPath:log.path])[items addObject:log];
+                dispatch_async(dispatch_get_main_queue(),^{if(items.count)SAPShareItems(items);else SAPMessage(SAPLocalized(@"the_log_is_empty"));});
+            });break;
+        }
+        case SAPSettingsResetJournal: {
+            UIAlertController *confirm=[UIAlertController alertControllerWithTitle:SAPLocalized(@"reset_log") message:SAPLocalized(@"clear_the_previous_pixie_log") preferredStyle:UIAlertControllerStyleAlert];
+            [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"no_2") style:UIAlertActionStyleCancel handler:nil]];
+            [confirm addAction:[UIAlertAction actionWithTitle:SAPLocalized(@"yes_2") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){
+                dispatch_async(SAPReportQueue(),^{
+                    NSError *journalError=nil,*traceError=nil;
+                    BOOL journalCleared=SAPJournalResetLogFiles(&journalError),traceCleared=SAPTraceReset(&traceError);
+                    SAPPlayerTraceReset();if(SAPDiagnosticsEnabled())SAPPlayerTraceSetActive(YES);
+                    dispatch_async(dispatch_get_main_queue(),^{
+                        SAPTracePlatformSetActive(SAPDiagnosticsEnabled());
+                        if(!journalCleared||!traceCleared){SAPMessage([NSString stringWithFormat:SAPLocalized(@"log_reset_was_not_fully_completed"),(journalError?:traceError).localizedDescription?:SAPLocalized(@"unknown_file_error")]);return;}
+                        SAP_JOURNAL_ACTION(@"log_reset",@{@"previous_pixie_history_removed":@YES,@"diagnostics_enabled":@(SAPDiagnosticsEnabled())});
+                        if(SAPDiagnosticsEnabled()){SAPTraceCaptureRuntimeManifest("manual_log_reset");SAPJournalRefresh(@"manual log reset");}
+                        SAPMessage(SAPDiagnosticsEnabled()?SAPLocalized(@"previous_pixie_logs_cleared_a_fresh"):SAPLocalized(@"previous_pixie_logs_cleared_diagnostics_remains"));
+                    });
+                });
+            }]];
+            SAPPresent(confirm);break;
+        }
+        case SAPSettingsExportReport: {
+            NSDictionary *native=[self diagnosticSnapshot];
+            dispatch_async(SAPReportQueue(),^{
+                NSDictionary *report=SAPCompleteDiagnosticSnapshot(native)[@"report"];
+                NSData *json=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:NULL];
+                NSURL *url=[SAPDocuments() URLByAppendingPathComponent:@"SpotifyAudioProbe.json"];
+                BOOL saved=json && [json writeToURL:url atomically:YES];
+                dispatch_async(dispatch_get_main_queue(),^{if(saved)SAPShare(url);else SAPMessage(SAPLocalized(@"could_not_save_the_report"));});
+            });break;
+        }
+        case SAPSettingsSendLog: {
+            SAP_JOURNAL_ACTION(@"send_log_requested",@{@"diagnostics_enabled":@(SAPDiagnosticsEnabled())});
+            NSDictionary *native=[self diagnosticSnapshot];
+            SAPExportSupportLog(native,^(NSURL *url,NSError *error){
+                if(url)SAPShare(url);else SAPMessage([NSString stringWithFormat:SAPLocalized(@"could_not_save_the_support_log"),error.localizedDescription?:SAPLocalized(@"unknown_error_2")]);
+            });break;
+        }
+    }
+}
+@end
+

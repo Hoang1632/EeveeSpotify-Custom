@@ -39,11 +39,18 @@ enum KaraokeFooterButton {
         }
         config.baseForegroundColor = .white
         config.cornerStyle = .capsule
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
         let button = UIButton(configuration: config)
+        button.configurationUpdateHandler = { btn in
+            btn.titleLabel?.numberOfLines = 1
+            btn.titleLabel?.lineBreakMode = .byTruncatingTail
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.78
+        }
         button.titleLabel?.numberOfLines = 1
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
         button.titleLabel?.adjustsFontSizeToFitWidth = true
-        button.titleLabel?.minimumScaleFactor = 0.8
+        button.titleLabel?.minimumScaleFactor = 0.78
         button.overrideUserInterfaceStyle = .dark
         button.addAction(UIAction { _ in KaraokeOverlayPresenter.present() }, for: .primaryActionTriggered)
         return button
@@ -67,7 +74,8 @@ enum KaraokeFooterButton {
 
         let (leftLimit, rightLimit) = horizontalSlot(in: row, rowFrame: rowFrame, root: root)
         let availableWidth = max(0, rightLimit - leftLimit)
-        let naturalSize = button.intrinsicContentSize
+        let unconstrained = button.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+        let naturalSize = unconstrained.width > 0 && unconstrained.height > 0 ? unconstrained : button.intrinsicContentSize
         let width = availableWidth > 0 ? min(naturalSize.width, availableWidth) : 0
         let centeredX = root.bounds.midX - width / 2
         let x: CGFloat
@@ -86,37 +94,47 @@ enum KaraokeFooterButton {
         var leftMaxX: CGFloat?
         var rightMinX: CGFloat?
         let midX = root.bounds.midX
+        let maxObstacleWidth = root.bounds.width * 0.6
 
-        func collectVisibleItems(from stack: UIStackView) {
-            for item in stack.arrangedSubviews {
-                guard !item.isHidden, item.alpha > 0.01, item !== button else { continue }
-                if let nested = item as? UIStackView {
-                    collectVisibleItems(from: nested)
-                    continue
+        func recordObstacle(_ view: UIView) {
+            let rect = view.convert(view.bounds, to: root)
+            guard rect.width > 0, rect.height > 0, rect.width < maxObstacleWidth else { return }
+            if rect.midX < midX {
+                leftMaxX = max(leftMaxX ?? rect.maxX, rect.maxX)
+            } else {
+                rightMinX = min(rightMinX ?? rect.minX, rect.minX)
+            }
+        }
+
+        func collectObstacles(in view: UIView) {
+            guard !view.isHidden, view.alpha > 0.01, view !== button else { return }
+            if view is UIControl || view is UIImageView || view is UILabel {
+                recordObstacle(view)
+                return
+            }
+            let children = (view as? UIStackView)?.arrangedSubviews ?? view.subviews
+            if !children.isEmpty {
+                for child in children {
+                    collectObstacles(in: child)
                 }
-                guard !isSpacerView(item) else { continue }
-                let rect = item.convert(item.bounds, to: root)
-                guard rect.width > 0, rect.height > 0 else { continue }
-                if rect.midX < midX {
-                    leftMaxX = max(leftMaxX ?? rect.maxX, rect.maxX)
-                } else {
-                    rightMinX = min(rightMinX ?? rect.minX, rect.minX)
+                return
+            }
+            if !(view is UIStackView) {
+                let hasGestures = !(view.gestureRecognizers ?? []).isEmpty
+                let hasSublayers = !(view.layer.sublayers ?? []).isEmpty
+                let hasVisibleBg = (view.backgroundColor?.cgColor.alpha ?? 0) > 0.01
+                if hasGestures || hasSublayers || hasVisibleBg || view.accessibilityIdentifier != nil {
+                    recordObstacle(view)
                 }
             }
         }
 
-        collectVisibleItems(from: row)
+        collectObstacles(in: row)
         let edgePadding = max(16, rowFrame.minX)
         let iconGap: CGFloat = 8
         let leftLimit = leftMaxX.map { $0 + iconGap } ?? edgePadding
         let rightLimit = rightMinX.map { $0 - iconGap } ?? (root.bounds.width - edgePadding)
         return (leftLimit, rightLimit)
-    }
-
-    private static func isSpacerView(_ view: UIView) -> Bool {
-        if view is UIControl || view is UIImageView || view is UILabel { return false }
-        if view.accessibilityIdentifier != nil { return false }
-        return !view.subviews.contains { !$0.isHidden && $0.alpha > 0.01 }
     }
 
     private static func update() {

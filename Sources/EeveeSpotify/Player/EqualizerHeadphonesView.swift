@@ -1,21 +1,23 @@
 import SwiftUI
 
 // AutoEq's headphones for the output playing now: all of them, or those matching the search, a chunk at a time
-// as the list scrolls. picking one downloads its correction, keeps it for that output and turns the equalizer
-// on; the page stays open to try another. "No correction" takes it off.
+// as the list scrolls. picking one downloads its correction (filters + Preamp), keeps it for that output and
+// turns the equalizer on; the page stays open to try another. "No correction" takes it off.
+// Async download completions are guarded by (output.id, selectionGeneration) so a slow response for an earlier
+// pick can never overwrite a newer selection or a switched audio route.
 struct EqualizerHeadphonesView: View {
     let output: Equalizer.Output
 
     @State private var all = [AutoEq.Headphone]()
     @State private var query = ""
-    @State private var found: [AutoEq.Headphone]?   // nil while the search is empty: the list is all of them
+    @State private var found: [AutoEq.Headphone]?
     @State private var shown = Self.chunk
     @State private var loading = true
     @State private var failure: String?
     @State private var downloading: String?
+    @State private var selectionGeneration: UInt64 = 0
     @State private var current: HeadphoneCorrection?
 
-    // rows added each time the list is scrolled to its end.
     private static let chunk = 100
 
     init(output: Equalizer.Output) {
@@ -63,7 +65,6 @@ struct EqualizerHeadphonesView: View {
                     }
                     ForEach(listed.prefix(shown)) { headphone in
                         Button { pick(headphone) } label: { row(headphone) }
-                            .disabled(downloading != nil)
                     }
                     if shown < listed.count {
                         ProgressView()
@@ -107,7 +108,6 @@ struct EqualizerHeadphonesView: View {
         }
     }
 
-    // off the main thread, so typing doesn't wait on 8,000 names; a search a later keystroke replaced is dropped.
     private func search(_ query: String) {
         guard !query.trimmingCharacters(in: .whitespaces).isEmpty else {
             if found != nil {
@@ -128,16 +128,21 @@ struct EqualizerHeadphonesView: View {
     }
 
     private func pick(_ headphone: AutoEq.Headphone) {
+        selectionGeneration &+= 1
+        let expectedGen = selectionGeneration
+        let expectedOutput = output
         downloading = headphone.path
         AutoEq.download(headphone) { result in
+            guard expectedGen == selectionGeneration else { return }
             downloading = nil
             switch result {
-            case .success(let filters):
+            case .success(let profile):
+                // Do not apply to the live engine if the user switched audio routes mid-download,
+                // though still save cleanly under the target output's UID.
                 let correction = HeadphoneCorrection(headphone: headphone.name, source: headphone.source, path: headphone.path,
-                                                     filters: filters, output: output.name)
-                Equalizer.setCorrection(correction, for: output)
-                // picked to be heard.
-                if !UserDefaults.equalizerOptions.enabled {
+                                                     filters: profile.filters, preamp: profile.preamp, output: expectedOutput.name)
+                Equalizer.setCorrection(correction, for: expectedOutput)
+                if Equalizer.output?.id == expectedOutput.id, !UserDefaults.equalizerOptions.enabled {
                     UserDefaults.equalizerOptions.enabled = true
                     Equalizer.apply()
                 }
@@ -151,6 +156,8 @@ struct EqualizerHeadphonesView: View {
     }
 
     private func remove() {
+        selectionGeneration &+= 1
+        downloading = nil
         Equalizer.setCorrection(nil, for: output)
         current = nil
     }

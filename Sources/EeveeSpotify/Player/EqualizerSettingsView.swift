@@ -11,13 +11,13 @@ struct EqualizerSettingsView: View {
     private let feedback = UISelectionFeedbackGenerator()
 
     private var gains: [Double] { Equalizer.normalized(options.gains) }
+    private var currentCorrection: HeadphoneCorrection? { output.flatMap { corrections[$0.id] } }
 
     private struct Remembered: Identifiable {
         let id: String
         let correction: HeadphoneCorrection
     }
 
-    // the corrections kept for other outputs than this one.
     private var others: [Remembered] {
         corrections.filter { $0.key != output?.id }.map { Remembered(id: $0.key, correction: $0.value) }
             .sorted { $0.correction.output.localizedStandardCompare($1.correction.output) == .orderedAscending }
@@ -31,6 +31,13 @@ struct EqualizerSettingsView: View {
 
     private func gain(_ band: Int) -> Binding<Double> {
         Binding(get: { gains[band] }, set: { set(band, $0) })
+    }
+
+    private var preampBinding: Binding<Double> {
+        Binding(
+            get: { Equalizer.clampedPreamp(options.preamp) },
+            set: { options.preamp = ValuePrompt.hundredths(Equalizer.clampedPreamp($0)) }
+        )
     }
 
     // turning it off asks first, every time; the toggle stays on until it's confirmed.
@@ -54,7 +61,7 @@ struct EqualizerSettingsView: View {
     }
 
     var body: some View {
-        let curve = Equalizer.curve(gains)
+        let curve = Equalizer.curve(gains, preamp: options.preamp)
         List {
             Section(footer: availability) {
                 SettingsToggle(title: "equalizer".localized, icon: "slider.vertical.3", color: Color(hex: "#BF5AF2"), isOn: $options.enabled)
@@ -62,14 +69,17 @@ struct EqualizerSettingsView: View {
 
             Section(footer: level(curve)) {
                 EqualizerCurveView(curve: curve, gains: gains, active: options.enabled, set: set)
-                    .frame(height: 160)
+                    .frame(height: 170)
                     .padding(.vertical, 8)
                 presetMenu
+                EqualizerPreampRow(preamp: preampBinding, autoPreamp: currentCorrection?.preamp, hasCorrection: currentCorrection != nil) {
+                    askPreamp()
+                }
                 SettingsToggle(title: "equalizer_prevent_clipping".localized, icon: "waveform", color: .orange, isOn: clipping)
             }
             .disabled(!options.enabled)
 
-            Section(header: Text("equalizer_headphones".localized), footer: Text("equalizer_headphones_footer".localized)) {
+            Section(header: Text("equalizer_headphones".localized), footer: headphonesFooter) {
                 if let output {
                     Button {
                         SettingsNavigator.push(EqualizerHeadphonesView(output: output), title: "equalizer_headphones".localized)
@@ -124,7 +134,10 @@ struct EqualizerSettingsView: View {
             }
             .disabled(!options.enabled)
 
-            SettingsResetSection(visible: gains != Equalizer.flat) { options.gains = Equalizer.flat }
+            SettingsResetSection(visible: gains != Equalizer.flat || options.preamp != 0) {
+                options.gains = Equalizer.flat
+                options.preamp = 0
+            }
 
             SpacerView()
         }
@@ -182,11 +195,22 @@ struct EqualizerSettingsView: View {
         }
     }
 
-    // how far the boosts go, and whether the limiter catches them.
+    @ViewBuilder private var headphonesFooter: some View {
+        if let currentCorrection, currentCorrection.preamp == nil {
+            Text("equalizer_headphones_legacy_preamp".localized)
+        } else {
+            Text("equalizer_headphones_footer".localized)
+        }
+    }
+
     @ViewBuilder private func level(_ curve: Equalizer.Curve) -> some View {
-        if options.enabled && curve.peak >= 0.05 {
-            let decibels = String(format: "%.1f", curve.peak)
-            Text((options.preventClipping ? "equalizer_headroom" : "equalizer_clipping").localizeWithFormat(decibels))
+        if options.enabled {
+            if curve.peak >= 0.05 {
+                let decibels = String(format: "%.1f", curve.peak)
+                Text((options.preventClipping ? "equalizer_headroom" : "equalizer_clipping").localizeWithFormat(decibels))
+            } else if gains == Equalizer.flat && currentCorrection == nil && options.preamp == 0 {
+                Text("equalizer_neutral_bypass".localized)
+            }
         }
     }
 
@@ -197,6 +221,13 @@ struct EqualizerSettingsView: View {
                                              keyboard: .numbersAndPunctuation) { set(band, $0) })
     }
 
+    private func askPreamp() {
+        feedback.selectionChanged()
+        ValuePrompt.present(ValuePrompt.make(title: "equalizer_preamp".localized, value: options.preamp,
+                                             range: Equalizer.preampRange, text: { "equalizer_db".localizeWithFormat(Equalizer.gainText($0)) },
+                                             keyboard: .numbersAndPunctuation) { options.preamp = ValuePrompt.hundredths($0) })
+    }
+
     private func savePreset() {
         let gains = gains
         ValuePrompt.present(ValuePrompt.name(title: "equalizer_save_preset".localized, message: "equalizer_save_preset_message".localized,
@@ -204,6 +235,49 @@ struct EqualizerSettingsView: View {
             Equalizer.save(name, gains: gains)
             userPresets = UserDefaults.equalizerUserPresets
         })
+    }
+}
+
+private struct EqualizerPreampRow: View {
+    @Binding var preamp: Double
+    let autoPreamp: Double?
+    let hasCorrection: Bool
+    let ask: () -> Void
+
+    private var value: String { "equalizer_db".localizeWithFormat(Equalizer.gainText(preamp)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text("equalizer_preamp".localized)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .frame(width: 54, alignment: .leading)
+                Slider(value: $preamp, in: Equalizer.preampRange, step: 0.5)
+                    .accessibility(label: Text("equalizer_preamp".localized))
+                    .accessibility(value: Text(value))
+                Text(Equalizer.gainText(preamp))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .frame(width: 46, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .onTapGesture { if preamp != 0 { preamp = 0 } }
+                    .onLongPressGesture(perform: ask)
+                    .accessibility(label: Text("equalizer_preamp".localized))
+                    .accessibility(value: Text(value))
+                    .accessibility(hint: Text(preamp != 0 ? "speed_pitch_reset_hint".localized : ""))
+                    .accessibility(addTraits: .isButton)
+                    .accessibilityAction(named: Text("speed_pitch_type".localized), ask)
+            }
+            if hasCorrection {
+                let subtitle = autoPreamp.map {
+                    "equalizer_autoeq_preamp".localizeWithFormat(Equalizer.gainText(ValuePrompt.hundredths($0)))
+                } ?? "equalizer_autoeq_preamp_unknown".localized
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -240,8 +314,12 @@ private struct EqualizerBandRow: View {
     }
 }
 
-// the bands from 20 Hz to 20 kHz over ±15 dB, with a dot where each slider is, and the headphone
-// correction as a dashed line. a dot drags up and down; a double tap on it puts it back to 0.
+// Plots actual biquad frequency responses at the negotiated hardware sample rate (or 48 kHz preview before
+// playback starts), never past Nyquist:
+// - Primary solid curve: combined static response (Preamp + 15-band EQ + AutoEq)
+// - Secondary subtle line (when AutoEq/preamp active): 15-band EQ response alone
+// - Dashed line (when AutoEq active): headphone correction alone
+// Dots mark each band's slider target and can be dragged up/down or double-tapped to reset.
 private struct EqualizerCurveView: View {
     let curve: Equalizer.Curve
     let gains: [Double]
@@ -256,54 +334,34 @@ private struct EqualizerCurveView: View {
 
     private static let range = 15.0
     private static let inset: CGFloat = 6
-    // how far from a dot, up or down, a finger still takes it.
     private static let grab: CGFloat = 30
-    // a touch that stays this close to where it landed is a tap, which changes nothing.
     private static let tapSlop: CGFloat = 6
     private static let marks: [(Double, String)] = [(100, "100"), (1000, "1k"), (10000, "10k")]
 
-    private static func x(_ frequency: Double, _ width: CGFloat) -> CGFloat {
-        CGFloat(log(frequency / 20) / log(1000)) * width
+    private var maxFreq: Double {
+        max(1000.0, curve.frequencies.last ?? 20000.0)
+    }
+
+    private func x(_ frequency: Double, _ width: CGFloat) -> CGFloat {
+        let clamped = max(20.0, min(maxFreq, frequency))
+        return CGFloat(log(clamped / 20.0) / log(maxFreq / 20.0)) * width
     }
 
     private static func y(_ decibels: Double, _ height: CGFloat) -> CGFloat {
         height / 2 - CGFloat(max(-range, min(range, decibels)) / range) * (height / 2 - inset)
     }
 
-    // a finger's height as a band's gain, on the sliders' half-dB steps.
     private static func gain(_ y: CGFloat, _ height: CGFloat) -> Double {
         let decibels = Double((height / 2 - y) / (height / 2 - inset)) * range
         return (max(Equalizer.gainRange.lowerBound, min(Equalizer.gainRange.upperBound, decibels)) * 2).rounded() / 2
     }
 
-    private static func line(_ values: [Double], _ width: CGFloat, _ height: CGFloat) -> [CGPoint] {
-        values.indices.map { CGPoint(x: CGFloat($0) / CGFloat(max(values.count - 1, 1)) * width, y: y(values[$0], height)) }
-    }
-
-    // a smooth line through the dots that never overshoots them (monotone cubic), flat past the end bands. the
-    // played response follows it closely; drawn as is, its small ripples read as dips between equal dots.
-    private func slidersLine(_ path: inout Path, _ width: CGFloat, _ height: CGFloat) {
-        let points = gains.indices.map { CGPoint(x: Self.x(Equalizer.frequencies[$0], width), y: Self.y(gains[$0], height)) }
-        guard let first = points.first, let last = points.last else { return }
-        let steps = zip(points, points.dropFirst()).map { ($1.y - $0.y) / ($1.x - $0.x) }
-        let slopes = points.indices.map { k -> CGFloat in
-            guard k > 0, k < points.count - 1, steps[k - 1] * steps[k] > 0 else { return 0 }
-            let before = points[k].x - points[k - 1].x, after = points[k + 1].x - points[k].x
-            let w1 = 2 * after + before, w2 = after + 2 * before
-            return (w1 + w2) / (w1 / steps[k - 1] + w2 / steps[k])
-        }
-        path.addLine(to: CGPoint(x: 0, y: first.y))
-        path.addLine(to: first)
-        for k in points.indices.dropLast() {
-            let a = points[k], b = points[k + 1], third = (b.x - a.x) / 3
-            path.addCurve(to: b, control1: CGPoint(x: a.x + third, y: a.y + slopes[k] * third),
-                          control2: CGPoint(x: b.x - third, y: b.y - slopes[k + 1] * third))
-        }
-        path.addLine(to: CGPoint(x: width, y: last.y))
+    private func line(_ values: [Double], _ width: CGFloat, _ height: CGFloat) -> [CGPoint] {
+        zip(curve.frequencies, values).map { CGPoint(x: x($0, width), y: Self.y($1, height)) }
     }
 
     private func nearest(_ point: CGPoint, _ width: CGFloat, _ height: CGFloat) -> Int? {
-        let band = gains.indices.min { abs(Self.x(Equalizer.frequencies[$0], width) - point.x) < abs(Self.x(Equalizer.frequencies[$1], width) - point.x) }
+        let band = gains.indices.min { abs(x(Equalizer.frequencies[$0], width) - point.x) < abs(x(Equalizer.frequencies[$1], width) - point.x) }
         guard let band, abs(Self.y(gains[band], height) - point.y) <= Self.grab else { return nil }
         return band
     }
@@ -340,15 +398,27 @@ private struct EqualizerCurveView: View {
             }
     }
 
+    private var rateBadge: String {
+        let khz = ValuePrompt.plain(curve.sampleRate / 1000.0)
+        return curve.isActualRate
+            ? "equalizer_rate_actual".localizeWithFormat(khz)
+            : "equalizer_rate_preview".localizeWithFormat(khz)
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width, height = geometry.size.height
             let accent = EeveeTheme.accent.opacity(active ? 1 : 0.35)
+            let hasCorrection = curve.correction.contains(where: { abs($0) > 0.01 })
+            let totalPts = line(curve.total, width, height)
+            let bandsPts = line(curve.bands, width, height)
+            let differsFromBands = zip(curve.total, curve.bands).contains(where: { abs($0 - $1) > 0.05 })
+
             ZStack(alignment: .topLeading) {
                 Path { path in
-                    for (frequency, _) in Self.marks {
-                        path.move(to: CGPoint(x: Self.x(frequency, width), y: 0))
-                        path.addLine(to: CGPoint(x: Self.x(frequency, width), y: height))
+                    for (frequency, _) in Self.marks where frequency < maxFreq {
+                        path.move(to: CGPoint(x: x(frequency, width), y: 0))
+                        path.addLine(to: CGPoint(x: x(frequency, width), y: height))
                     }
                     for level in [-12.0, 12] {
                         path.move(to: CGPoint(x: 0, y: Self.y(level, height)))
@@ -356,38 +426,58 @@ private struct EqualizerCurveView: View {
                     }
                 }
                 .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
+
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: height / 2))
                     path.addLine(to: CGPoint(x: width, y: height / 2))
                 }
                 .stroke(Color.secondary.opacity(0.4), lineWidth: 1)
+
                 ForEach(Self.marks.indices, id: \.self) { index in
-                    Text(Self.marks[index].1)
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundColor(.secondary)
-                        .position(x: Self.x(Self.marks[index].0, width) + 12, y: height - 6)
+                    if Self.marks[index].0 < maxFreq {
+                        Text(Self.marks[index].1)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .position(x: x(Self.marks[index].0, width) + 12, y: height - 6)
+                    }
                 }
-                if curve.correction.contains(where: { abs($0) > 0.01 }) {
-                    Path { path in path.addLines(Self.line(curve.correction, width, height)) }
-                        .stroke(Color.secondary.opacity(active ? 0.8 : 0.35), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3]))
+
+                Text(rateBadge)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, 2)
+
+                if hasCorrection {
+                    Path { path in path.addLines(line(curve.correction, width, height)) }
+                        .stroke(Color.secondary.opacity(active ? 0.75 : 0.3), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3]))
                 }
-                Path { path in
-                    path.move(to: CGPoint(x: 0, y: height / 2))
-                    slidersLine(&path, width, height)
-                    path.addLine(to: CGPoint(x: width, y: height / 2))
-                    path.closeSubpath()
+
+                if differsFromBands && !bandsPts.isEmpty {
+                    Path { path in path.addLines(bandsPts) }
+                        .stroke(accent.opacity(0.45), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
                 }
-                .fill(accent.opacity(0.15))
-                Path { path in
-                    path.move(to: CGPoint(x: 0, y: Self.y(gains.first ?? 0, height)))
-                    slidersLine(&path, width, height)
+
+                if let first = totalPts.first, let last = totalPts.last {
+                    Path { path in
+                        path.move(to: CGPoint(x: first.x, y: height / 2))
+                        path.addLines(totalPts)
+                        path.addLine(to: CGPoint(x: last.x, y: height / 2))
+                        path.closeSubpath()
+                    }
+                    .fill(accent.opacity(0.15))
+
+                    Path { path in path.addLines(totalPts) }
+                        .stroke(accent, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 }
-                    .stroke(accent, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+
                 ForEach(gains.indices, id: \.self) { band in
-                    Circle()
-                        .fill(accent)
-                        .frame(width: grabbed == band ? 12 : 7, height: grabbed == band ? 12 : 7)
-                        .position(x: Self.x(Equalizer.frequencies[band], width), y: Self.y(gains[band], height))
+                    if Equalizer.frequencies[band] < maxFreq {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: grabbed == band ? 12 : 7, height: grabbed == band ? 12 : 7)
+                            .position(x: x(Equalizer.frequencies[band], width), y: Self.y(gains[band], height))
+                    }
                 }
             }
             .contentShape(Rectangle())

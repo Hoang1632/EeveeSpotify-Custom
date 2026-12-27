@@ -8,19 +8,21 @@ import EeveeSpotifyC
 struct EqualizerOptions: Codable, Equatable {
     var enabled = false
     var gains = Equalizer.flat
+    var preamp = 0.0
     var preventClipping = true
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, gains, preventClipping
+        case enabled, gains, preamp, preventClipping
     }
 
-    // options saved before a field existed keep decoding.
+    // options saved before a field existed keep decoding cleanly.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         gains = try container.decodeIfPresent([Double].self, forKey: .gains) ?? Equalizer.flat
+        preamp = try container.decodeIfPresent(Double.self, forKey: .preamp) ?? 0.0
         preventClipping = try container.decodeIfPresent(Bool.self, forKey: .preventClipping) ?? true
     }
 }
@@ -43,12 +45,38 @@ struct ParametricFilter: Codable, Equatable {
 }
 
 // a headphone's correction, kept for the output it was picked on.
+// `preamp` is nil for legacy profiles saved before Preamp parsing was added (semantically "unknown" -> 0 dB
+// legacy-compatible, shown in UI so the user can re-download without silent level changes).
 struct HeadphoneCorrection: Codable, Equatable {
     var headphone: String           // AutoEq's name for it
     var source: String              // who measured it: "oratory1990", "crinacle on 711"
     var path: String                // its folder in AutoEq's results, as the index writes it
     var filters: [ParametricFilter]
+    var preamp: Double?
     var output: String              // the output's name when it was picked: "AirPods Pro"
+
+    init(headphone: String, source: String, path: String, filters: [ParametricFilter], preamp: Double?, output: String) {
+        self.headphone = headphone
+        self.source = source
+        self.path = path
+        self.filters = filters
+        self.preamp = preamp
+        self.output = output
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case headphone, source, path, filters, preamp, output
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        headphone = try container.decode(String.self, forKey: .headphone)
+        source = try container.decode(String.self, forKey: .source)
+        path = try container.decode(String.self, forKey: .path)
+        filters = try container.decode([ParametricFilter].self, forKey: .filters)
+        preamp = try container.decodeIfPresent(Double.self, forKey: .preamp)
+        output = try container.decode(String.self, forKey: .output)
+    }
 }
 
 extension UserDefaults {
@@ -72,6 +100,7 @@ enum Equalizer {
     static let bandCount = Int(EeveeEqualizerBandCount)
     static let flat = [Double](repeating: 0, count: bandCount)
     static let gainRange: ClosedRange<Double> = -12...12
+    static let preampRange: ClosedRange<Double> = -12...6
     static let frequencies = (0..<bandCount).map { EeveeEqualizerFrequency($0) }
     static let routeChanged = Notification.Name("EeveeEqualizerRouteChanged")
 
@@ -98,18 +127,22 @@ enum Equalizer {
         Preset(key: "podcast", gains: [-6, -6, -4, -2, -1, 0, 1, 2, 2, 2, 1, 0, -1, -2, -3]),
     ]
 
-    // a stored list of another length is padded or cut, so the C side always gets every band.
     static func normalized(_ gains: [Double]) -> [Double] {
         Array((gains + flat).prefix(bandCount))
     }
 
-    static func apply(_ options: EqualizerOptions = UserDefaults.equalizerOptions) {
-        EeveeEqualizerSet(options.enabled, normalized(options.gains), options.preventClipping)
+    static func clampedPreamp(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return max(preampRange.lowerBound, min(preampRange.upperBound, value))
+    }
+
+    @discardableResult
+    static func apply(_ options: EqualizerOptions = UserDefaults.equalizerOptions) -> UInt64 {
+        EeveeEqualizerSet(options.enabled, normalized(options.gains), clampedPreamp(options.preamp), options.preventClipping)
     }
 
     // MARK: - your presets
 
-    // saved under a name already taken, it replaces that one.
     static func save(_ name: String, gains: [Double]) {
         var presets = UserDefaults.equalizerUserPresets.filter { $0.name != name }
         presets.append(EqualizerUserPreset(name: name, gains: normalized(gains)))
@@ -123,7 +156,6 @@ enum Equalizer {
         let name: String
     }
 
-    // where Spotify's sound goes now, nil without an output (the session not set up yet).
     static var output: Output? {
         guard let port = AVAudioSession.sharedInstance().currentRoute.outputs.first else { return nil }
         return Output(id: port.uid, name: port.portName)
@@ -143,12 +175,22 @@ enum Equalizer {
         applyCorrection()
     }
 
-    // the current output's correction, or none, to the C side. the log leaves the output's UID out: for Bluetooth
-    // it's the device's address.
-    static func applyCorrection() {
+    @discardableResult
+    static func applyCorrection() -> UInt64 {
         let correction = correction
-        equalizerLog("output %@, correction %@", output?.name ?? "none", correction?.headphone ?? "none")
+        let preamp = correction?.preamp ?? 0.0
         let filters = correction?.filters ?? []
+        let rate = EeveeEqualizerSampleRate()
+        if rate > 0 {
+            let skipped = filters.filter { $0.frequency >= 0.45 * rate }.count
+            if skipped > 0 {
+                equalizerLog("warning: %d AutoEq filter(s) exceed 0.45 * %.0f Hz Nyquist margin and will pass through", skipped, rate)
+            }
+        }
+        equalizerLog("output %@, correction %@ (preamp %@)",
+                     output?.name ?? "none",
+                     correction?.headphone ?? "none",
+                     correction?.preamp.map { String(format: "%+.1f dB", $0) } ?? (correction == nil ? "none" : "unknown/legacy 0 dB"))
         let kinds = filters.map { filter -> EeveeEqualizerFilter in
             switch filter.kind {
             case .peak: return .peak
@@ -156,21 +198,31 @@ enum Equalizer {
             case .highShelf: return .highShelf
             }
         }
-        EeveeEqualizerSetCorrection(kinds, filters.map(\.frequency), filters.map(\.gain), filters.map(\.q), filters.count)
+        return EeveeEqualizerSetCorrection(kinds, filters.map(\.frequency), filters.map(\.gain), filters.map(\.q), filters.count, preamp)
     }
 
     // MARK: - drawing and text
 
     struct Curve {
-        var bands: [Double]         // from 20 Hz to 20 kHz, log spaced
-        var correction: [Double]    // the same points, the current output's correction alone
-        var peak: Double            // dB, the two together at their highest boost
+        var frequencies: [Double]   // log spaced from 20 Hz to min(20 kHz, 0.49 * sampleRate)
+        var bands: [Double]         // 15-band EQ biquad response
+        var correction: [Double]    // current output's AutoEq biquad response
+        var total: [Double]         // combined static response (Preamp + EQ + AutoEq)
+        var peak: Double            // dB, highest combined static boost (>= 0)
+        var sampleRate: Double      // negotiated rate or 48000 preview
+        var isActualRate: Bool
     }
 
-    static func curve(_ gains: [Double], points: Int = 128) -> Curve {
-        var frequencies = [Double](repeating: 0, count: points), bands = frequencies, correction = frequencies
-        let peak = EeveeEqualizerCurve(normalized(gains), points, &frequencies, &bands, &correction)
-        return Curve(bands: bands, correction: correction, peak: max(0, peak))
+    static func curve(_ gains: [Double], preamp: Double = 0.0, points: Int = 128) -> Curve {
+        var frequencies = [Double](repeating: 0, count: points)
+        var bands = frequencies
+        var correction = frequencies
+        var total = frequencies
+        var outRate = 0.0
+        let peak = EeveeEqualizerCurve(normalized(gains), clampedPreamp(preamp), points, &frequencies, &bands, &correction, &total, &outRate)
+        let isActual = outRate > 0
+        return Curve(frequencies: frequencies, bands: bands, correction: correction, total: total,
+                     peak: max(0, peak), sampleRate: isActual ? outRate : 48000.0, isActualRate: isActual)
     }
 
     static func frequencyText(_ frequency: Double) -> String {
@@ -191,9 +243,9 @@ enum Equalizer {
         }
         apply()
         applyCorrection()
-        // posted on the audio session's own thread; handed to main without waiting for it.
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { _ in
             DispatchQueue.main.async {
+                EeveeEqualizerNotifyDiscontinuity()
                 applyCorrection()
                 NotificationCenter.default.post(name: routeChanged, object: nil)
             }

@@ -1,4 +1,5 @@
 import Foundation
+import EeveeSpotifyC
 
 // headphone corrections from AutoEq (github.com/jaakkopasanen/AutoEq, MIT, Jaakko Pasanen), read from its public
 // repository when asked for: the index of its results, cached for a month, and a headphone's parametric file.
@@ -17,6 +18,11 @@ enum AutoEq {
         fileprivate let folded: [UInt8]
 
         var id: String { path }
+    }
+
+    struct ParametricProfile: Equatable {
+        let filters: [ParametricFilter]
+        let preamp: Double?
     }
 
     private static let results = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/"
@@ -47,7 +53,6 @@ enum AutoEq {
         var headphones = [Headphone]()
         markdown.enumerateLines { line, _ in
             guard line.hasPrefix("- [") else { return }
-            // the last "](./" and the last ") by ": names hold brackets, folders parentheses.
             guard let link = line.range(of: "](./", options: .backwards),
                   let by = line.range(of: ") by ", options: .backwards),
                   by.lowerBound > link.upperBound else { return }
@@ -60,8 +65,6 @@ enum AutoEq {
         return headphones
     }
 
-    // the headphones holding every word of `query` in their name or source, case and accents aside; those with
-    // every word in the name first ("airpods pro 2" isn't the AirPods Pro measured on a 5128).
     static func search(_ all: [Headphone], _ query: String) -> [Headphone] {
         let words = query.split(whereSeparator: \.isWhitespace).map { fold(String($0)) }
         guard !words.isEmpty else { return [] }
@@ -76,8 +79,6 @@ enum AutoEq {
         return byName + bySource
     }
 
-    // the index, from the cache unless `refresh` or it's a month old, else from GitHub; the cache still answers
-    // when GitHub doesn't. `done` runs on the main queue, with the error when GitHub didn't answer.
     static func loadIndex(refresh: Bool = false, done: @escaping ([Headphone], String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let cached = cacheFile.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map(parseIndex) ?? []
@@ -114,57 +115,83 @@ enum AutoEq {
         }
     }
 
-    // ASCII letters, digits and these: CharacterSet.alphanumerics holds every script's, and before iOS 17
-    // URL(string:) refuses those raw (23 of the index's folders have one, an accent or a zero-width space).
     private static let unescaped = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
 
-    // the folder decoded and encoded again: the index leaves some characters raw ("&", parentheses) that are
-    // safer escaped.
     static func parametricURL(_ path: String) -> URL? {
         let folder = path.removingPercentEncoding ?? path
         let file = "\(folder)/\((folder as NSString).lastPathComponent) ParametricEQ.txt"
         return file.addingPercentEncoding(withAllowedCharacters: unescaped).flatMap { URL(string: results + $0) }
     }
 
-    // a parametric file's filters, nil when a filter that's on is of a kind this doesn't know or can't be read, or
-    // there are none: a correction missing some of its filters would play wrong without saying so.
-    static func parseParametric(_ text: String) -> [ParametricFilter]? {
-        let pattern = #"^Filter\s+\d+:\s+ON\s+([A-Z]+)\s+Fc\s+([0-9.]+)\s*Hz\s+Gain\s+(-?[0-9.]+)\s*dB\s+Q\s+([0-9.]+)"#
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return nil }
+    // Parses an AutoEq parametric file strictly: validates Preamp (if present), every enabled filter's kind,
+    // finite ranges (0 < Fc < 22 kHz, 0.05 <= Q <= 50, -30 <= Gain <= 30), and max section count (16).
+    // Returns nil rather than silently dropping unsupported/corrupt filters while claiming the profile applied.
+    static func parseParametric(_ text: String) -> ParametricProfile? {
+        let preampRegex = try? NSRegularExpression(pattern: #"^Preamp:\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*dB\b"#, options: [.caseInsensitive])
+        let filterPattern = #"^Filter\s+\d+:\s+ON\s+([A-Z]+)\s+Fc\s+([0-9]+(?:\.[0-9]+)?)\s*Hz\s+Gain\s+([+-]?[0-9]+(?:\.[0-9]+)?)\s*dB\s+Q\s+([0-9]+(?:\.[0-9]+)?)\b"#
+        guard let filterRegex = try? NSRegularExpression(pattern: filterPattern, options: []) else { return nil }
+
+        var preamp: Double?
         var filters = [ParametricFilter]()
-        var unknown = false
-        let range = NSRange(text.startIndex..., in: text)
-        expression.enumerateMatches(in: text, range: range) { match, _, _ in
-            guard let match else { return }
-            let field = { (index: Int) in Range(match.range(at: index), in: text).map { String(text[$0]) } ?? "" }
-            let kind: ParametricFilter.Kind
-            switch field(1) {
-            case "PK": kind = .peak
-            case "LSC": kind = .lowShelf
-            case "HSC": kind = .highShelf
-            default:
-                unknown = true
-                return
+        var enabledCount = 0
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if line.lowercased().hasPrefix("preamp:") {
+                let nsRange = NSRange(line.startIndex..., in: line)
+                guard let match = preampRegex?.firstMatch(in: line, range: nsRange),
+                      let valueRange = Range(match.range(at: 1), in: line),
+                      let value = Double(line[valueRange]),
+                      value.isFinite, (-30.0...12.0).contains(value) else {
+                    return nil
+                }
+                preamp = value
+                continue
             }
-            guard let frequency = Double(field(2)), let gain = Double(field(3)), let q = Double(field(4)) else {
-                unknown = true
-                return
+
+            if line.range(of: #"^Filter\s+\d+:\s+ON\b"#, options: .regularExpression) != nil {
+                enabledCount += 1
+                let nsRange = NSRange(line.startIndex..., in: line)
+                guard let match = filterRegex.firstMatch(in: line, range: nsRange) else { return nil }
+                let field = { (index: Int) in Range(match.range(at: index), in: line).map { String(line[$0]) } ?? "" }
+                let kind: ParametricFilter.Kind
+                switch field(1) {
+                case "PK": kind = .peak
+                case "LSC": kind = .lowShelf
+                case "HSC": kind = .highShelf
+                default: return nil
+                }
+                guard let frequency = Double(field(2)),
+                      let gain = Double(field(3)),
+                      let q = Double(field(4)),
+                      frequency.isFinite, frequency > 0, frequency < 22000,
+                      gain.isFinite, (-30.0...30.0).contains(gain),
+                      q.isFinite, (0.05...50.0).contains(q) else {
+                    return nil
+                }
+                filters.append(ParametricFilter(kind: kind, frequency: frequency, gain: gain, q: q))
             }
-            filters.append(ParametricFilter(kind: kind, frequency: frequency, gain: gain, q: q))
         }
-        let enabled = text.split(whereSeparator: \.isNewline)
-            .filter { $0.range(of: #"^Filter\s+\d+:\s+ON\b"#, options: .regularExpression) != nil }.count
-        return unknown || filters.isEmpty || filters.count != enabled ? nil : filters
+
+        guard !filters.isEmpty,
+              filters.count == enabledCount,
+              filters.count <= Int(EeveeEqualizerMaxCorrection) else {
+            return nil
+        }
+        return ParametricProfile(filters: filters, preamp: preamp)
     }
 
     // downloaded since launch, so trying corrections back and forth fetches each once. main queue only.
-    private static var downloaded = [String: [ParametricFilter]]()
+    private static var downloaded = [String: ParametricProfile]()
 
-    // the headphone's filters, or why not, on the main queue.
-    static func download(_ headphone: Headphone, done: @escaping (Result<[ParametricFilter], DownloadError>) -> Void) {
-        if let filters = downloaded[headphone.path] {
-            equalizerLog("AutoEq %@ (%@): %d filters, downloaded before", headphone.name, headphone.source, filters.count)
-            done(.success(filters))
+    static func download(_ headphone: Headphone, done: @escaping (Result<ParametricProfile, DownloadError>) -> Void) {
+        if let profile = downloaded[headphone.path] {
+            equalizerLog("AutoEq %@ (%@): %d filters (preamp %@), downloaded before",
+                         headphone.name, headphone.source, profile.filters.count,
+                         profile.preamp.map { String(format: "%+.1f dB", $0) } ?? "none")
+            done(.success(profile))
             return
         }
         guard let url = parametricURL(headphone.path) else {
@@ -173,16 +200,17 @@ enum AutoEq {
         }
         session.dataTask(with: url) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let filters = status == 200 ? data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(parseParametric) : nil
+            let profile = status == 200 ? data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(parseParametric) : nil
             DispatchQueue.main.async {
-                if let filters {
-                    downloaded[headphone.path] = filters
-                    equalizerLog("AutoEq %@ (%@): %d filters", headphone.name, headphone.source, filters.count)
-                    done(.success(filters))
+                if let profile {
+                    downloaded[headphone.path] = profile
+                    equalizerLog("AutoEq %@ (%@): %d filters (preamp %@)",
+                                 headphone.name, headphone.source, profile.filters.count,
+                                 profile.preamp.map { String(format: "%+.1f dB", $0) } ?? "none")
+                    done(.success(profile))
                 } else {
-                    // a 200 without filters is a file this can't read: a new filter kind, or another layout.
                     equalizerLog("AutoEq %@ (%@) failed: HTTP %d, %@", headphone.name, headphone.source, status,
-                                 error?.localizedDescription ?? (status == 200 ? "no filters it can read" : "no file"))
+                                 error?.localizedDescription ?? (status == 200 ? "unreadable or unsupported filters" : "no file"))
                     done(.failure(DownloadError(message: error?.localizedDescription
                         ?? (status == 404 ? "autoeq_no_parametric".localized : "autoeq_unreadable".localized))))
                 }

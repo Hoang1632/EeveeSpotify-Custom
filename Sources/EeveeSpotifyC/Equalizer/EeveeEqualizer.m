@@ -1,27 +1,29 @@
-// what Swift calls (include/EeveeEqualizer.h). the sliders and the correction are kept here and designed again
+// what Swift calls (include/EeveeEqualizer.h). the sliders, preamp and correction are kept here and designed again
 // for the music's output rate whenever any of them changes, then handed to the render thread (Equalizer.m).
 #import "EeveeEqualizer.h"
 #import "../Shared/LogSink.h"
 #import "Equalizer.h"
+#import <math.h>
 
 _Static_assert(EeveeEqualizerBandCount == kEqualizerBands && EeveeEqualizerMaxCorrection == kEqualizerMaxCorrection
                && (int)EeveeEqualizerFilterHighShelf == (int)EqualizerHighShelf, "one size");
 
-// a change settles this long before the report line, so a dragged slider makes one line, not one per step.
-static const double kReportAfter = 3;
+static const double kReportAfter = 3.0;
 
 static BOOL sg_on, sg_set, sg_preventClipping = YES;
 static double sg_gains[kEqualizerBands];
+static double sg_manualPreamp;
+static double sg_correctionPreamp;
 static EqualizerFilter sg_correction[kEqualizerMaxCorrection];
 static int sg_correctionCount;
 static double sg_rate;          // 0 until the music's output starts
-static double sg_peak;          // dB, the highest point of the design handed over last
+static double sg_peak;          // dB, highest static combined point of last published design
+static uint64_t sg_lastPublishedGen;
 
 void EeveeEqualizerSetLog(void (^log)(NSString *message)) {
     EeveeLogSinkSet(EeveeLogEqualizer, log);
 }
 
-// the equalizer's log lines, through the sink Swift sets (EeveeEqualizerSetLog). never on the render thread.
 static void EQLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
 static void EQLog(NSString *format, ...) {
@@ -31,23 +33,28 @@ static void EQLog(NSString *format, ...) {
     va_end(args);
 }
 
-// what it's set to, and what the render thread did with it since the last report. "for another rate" climbing
-// means the design didn't follow the output; "refused" that the hardware's format isn't one the in-place path
-// reads (the speed & pitch lines have the format). "limited" counts buffers the limiter turned down; the trim is
-// its slow turn-down at the moment of the report.
+static double totalPreampDB(double manualPreamp) {
+    double corr = sg_correctionCount > 0 ? sg_correctionPreamp : 0.0;
+    double sum = manualPreamp + corr;
+    return isfinite(sum) ? fmax(kEqualizerPreampMin, fmin(kEqualizerPreampMax, sum)) : 0.0;
+}
+
 static void report(void) {
     static EqualizerStats last;
     EqualizerStats now = EqualizerReadStats();
     NSMutableArray<NSString *> *bands = [NSMutableArray arrayWithCapacity:kEqualizerBands];
     for (int i = 0; i < kEqualizerBands; i++) [bands addObject:[NSString stringWithFormat:@"%+g", sg_gains[i]]];
     NSString *rate = sg_rate > 0 ? [NSString stringWithFormat:@"at %.0f Hz", sg_rate] : @"waiting for Spotify's output";
-    // the peak is known once a design is made, for the output's rate.
-    NSString *level = sg_rate <= 0          ? (sg_preventClipping ? @"clip prevention on" : @"clip prevention off")
-                      : sg_preventClipping ? [NSString stringWithFormat:@"limiter on, peaks at +%.2f dB, trim %.2f dB", sg_peak, now.trim]
-                                           : [NSString stringWithFormat:@"clip prevention off, peaks at +%.2f dB", sg_peak];
-    EQLog(@"%@ %@, bands %@, correction %d filters, %@; since the last report %llu buffers run, %llu limited, %llu for "
-          @"another rate, %llu refused, %llu passed over, %llu cleared after a fault",
-          sg_on ? @"on" : @"off", rate, [bands componentsJoinedByString:@" "], sg_correctionCount, level,
+    double preamp = sg_on ? totalPreampDB(sg_manualPreamp) : 0.0;
+    NSString *level = sg_rate <= 0          ? (sg_preventClipping ? @"true-peak limiter on" : @"clip prevention off")
+                      : sg_preventClipping ? [NSString stringWithFormat:@"true-peak limiter on, preamp %+.1f dB, peaks at +%.2f dB, trim %.2f dB",
+                                              preamp, sg_peak, now.trim]
+                                           : [NSString stringWithFormat:@"clip prevention off, preamp %+.1f dB, peaks at +%.2f dB", preamp, sg_peak];
+    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; gen %llu/%llu; since the last report %llu buffers run, "
+          @"%llu limited, %llu for another rate, %llu refused, %llu passed over, %llu cleared after a fault",
+          sg_on ? @"on" : @"off", rate, [bands componentsJoinedByString:@" "], sg_correctionCount,
+          sg_correctionCount > 0 ? sg_correctionPreamp : 0.0, level,
+          (unsigned long long)now.appliedGeneration, (unsigned long long)sg_lastPublishedGen,
           now.run - last.run, now.limited - last.limited, now.otherRate - last.otherRate, now.refused - last.refused,
           now.passedOver - last.passedOver, now.cleared - last.cleared);
     last = now;
@@ -61,56 +68,79 @@ static void scheduleReport(void) {
     });
 }
 
-static void publish(void) {
+static uint64_t publish(void) {
     scheduleReport();
-    if (sg_rate <= 0) return;
+    if (sg_rate <= 0) return sg_lastPublishedGen;
     static const double flat[kEqualizerBands];
     EqualizerDesign design;
-    EqualizerDesignFor(sg_rate, sg_on ? sg_gains : flat, sg_correction, sg_on ? sg_correctionCount : 0, &design);
+    double preamp = sg_on ? totalPreampDB(sg_manualPreamp) : 0.0;
+    EqualizerDesignForPreamp(sg_rate, sg_on ? sg_gains : flat, preamp, sg_correction, sg_on ? sg_correctionCount : 0, &design);
     sg_peak = design.peak;
-    design.limit = sg_preventClipping;
-    EqualizerPublish(&design);
+    design.limit = sg_on && sg_preventClipping && !design.flat;
+    sg_lastPublishedGen = EqualizerPublish(&design);
+    return sg_lastPublishedGen;
 }
 
 double EeveeEqualizerFrequency(NSInteger band) {
-    return band >= 0 && band < kEqualizerBands ? kEqualizerFrequencies[band] : 0;
+    return band >= 0 && band < kEqualizerBands ? kEqualizerFrequencies[band] : 0.0;
 }
 
-void EeveeEqualizerSet(BOOL on, const double *gains, BOOL preventClipping) {
+double EeveeEqualizerSampleRate(void) {
+    return sg_rate;
+}
+
+uint64_t EeveeEqualizerAppliedGeneration(void) {
+    return EqualizerAppliedGeneration();
+}
+
+void EeveeEqualizerNotifyDiscontinuity(void) {
+    EqualizerNotifyDiscontinuity();
+}
+
+uint64_t EeveeEqualizerSet(BOOL on, const double *gains, double preampDB, BOOL preventClipping) {
     double next[kEqualizerBands];
     for (int i = 0; i < kEqualizerBands; i++) {
-        next[i] = isfinite(gains[i]) ? fmax(-kEqualizerGainLimit, fmin(kEqualizerGainLimit, gains[i])) : 0;
+        next[i] = isfinite(gains[i]) ? fmax(-kEqualizerGainLimit, fmin(kEqualizerGainLimit, gains[i])) : 0.0;
     }
+    double nextPreamp = isfinite(preampDB) ? fmax(-12.0, fmin(6.0, preampDB)) : 0.0;
     preventClipping = !!preventClipping;
-    if (sg_set && on == sg_on && preventClipping == sg_preventClipping && memcmp(next, sg_gains, sizeof next) == 0) return;
+    if (sg_set && on == sg_on && preventClipping == sg_preventClipping && nextPreamp == sg_manualPreamp
+        && memcmp(next, sg_gains, sizeof next) == 0) {
+        return sg_lastPublishedGen;
+    }
     if (!sg_set || on != sg_on) EQLog(@"%@", on ? @"on" : @"off");
-    // at launch only when off, it being on by default.
-    if (sg_set ? preventClipping != sg_preventClipping : !preventClipping) EQLog(@"clip prevention %@", preventClipping ? @"on" : @"off");
+    if (sg_set ? preventClipping != sg_preventClipping : !preventClipping) {
+        EQLog(@"clip prevention %@", preventClipping ? @"on" : @"off");
+    }
     sg_set = YES;
     sg_on = on;
+    sg_manualPreamp = nextPreamp;
     sg_preventClipping = preventClipping;
     memcpy(sg_gains, next, sizeof next);
-    publish();
+    return publish();
 }
 
-void EeveeEqualizerSetCorrection(const EeveeEqualizerFilter *kinds, const double *frequencies, const double *gains, const double *qs,
-                                 NSInteger count) {
+uint64_t EeveeEqualizerSetCorrection(const EeveeEqualizerFilter *kinds, const double *frequencies, const double *gains, const double *qs,
+                                     NSInteger count, double preampDB) {
     EqualizerFilter next[kEqualizerMaxCorrection] = {0};
     int filters = (int)MAX(0, MIN(count, kEqualizerMaxCorrection));
     for (int i = 0; i < filters; i++) {
-        // the same order as EqualizerFilterType.
-        EqualizerFilterType type = kinds[i] >= EeveeEqualizerFilterPeak && kinds[i] <= EeveeEqualizerFilterHighShelf ? (EqualizerFilterType)kinds[i] : EqualizerPeak;
+        EqualizerFilterType type = (kinds[i] >= EeveeEqualizerFilterPeak && kinds[i] <= EeveeEqualizerFilterHighShelf)
+                                       ? (EqualizerFilterType)kinds[i]
+                                       : EqualizerPeak;
         next[i] = (EqualizerFilter){type, frequencies[i], gains[i], qs[i]};
     }
-    BOOL same = filters == sg_correctionCount;
+    double nextPreamp = (filters > 0 && isfinite(preampDB)) ? fmax(-30.0, fmin(12.0, preampDB)) : 0.0;
+    BOOL same = filters == sg_correctionCount && nextPreamp == sg_correctionPreamp;
     for (int i = 0; same && i < filters; i++) {
         same = next[i].type == sg_correction[i].type && next[i].frequency == sg_correction[i].frequency
                && next[i].gain == sg_correction[i].gain && next[i].q == sg_correction[i].q;
     }
-    if (same) return;
+    if (same) return sg_lastPublishedGen;
     memcpy(sg_correction, next, sizeof next);
     sg_correctionCount = filters;
-    publish();
+    sg_correctionPreamp = nextPreamp;
+    return publish();
 }
 
 void EeveeEqualizerFollowOutput(double rate) {
@@ -120,13 +150,25 @@ void EeveeEqualizerFollowOutput(double rate) {
     publish();
 }
 
-double EeveeEqualizerCurve(const double *gains, NSInteger count, double *frequencies, double *decibels, double *correction) {
+double EeveeEqualizerCurve(const double *gains, double preampDB, NSInteger count, double *frequencies,
+                           double *decibels, double *correction, double *total, double * _Nullable outSampleRate) {
+    if (outSampleRate) *outSampleRate = sg_rate;
+    double rate = sg_rate > 0 ? sg_rate : 48000.0;
+    double combinedPreamp = totalPreampDB(isfinite(preampDB) ? fmax(-12.0, fmin(6.0, preampDB)) : 0.0);
     EqualizerDesign design;
-    EqualizerDesignFor(48000, gains, sg_correction, sg_correctionCount, &design);
+    EqualizerDesignForPreamp(rate, gains, combinedPreamp, sg_correction, sg_correctionCount, &design);
+
+    // Never plot past Nyquist (cap at min(20 kHz, 0.49 * rate)).
+    double maxFreq = fmin(20000.0, 0.49 * rate);
+    double ratio = maxFreq / 20.0;
     for (NSInteger n = 0; n < count; n++) {
-        frequencies[n] = count > 1 ? 20 * pow(1000, (double)n / (count - 1)) : 1000;
-        decibels[n] = EqualizerResponse(&design, 0, kEqualizerBands, frequencies[n]);
-        correction[n] = EqualizerResponse(&design, kEqualizerBands, design.count - kEqualizerBands, frequencies[n]);
+        double f = count > 1 ? 20.0 * pow(ratio, (double)n / (double)(count - 1)) : 1000.0;
+        frequencies[n] = f;
+        double bandDB = EqualizerResponse(&design, 0, kEqualizerBands, f);
+        double corrDB = EqualizerResponse(&design, kEqualizerBands, design.count - kEqualizerBands, f);
+        decibels[n] = bandDB;
+        correction[n] = corrDB;
+        total[n] = combinedPreamp + bandDB + corrDB;
     }
     return design.peak;
 }

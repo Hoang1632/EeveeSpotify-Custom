@@ -19,19 +19,32 @@ void EeveeEqualizerSetLog(void (^log)(NSString *message));
 // a band's centre in Hz, lowest first.
 double EeveeEqualizerFrequency(NSInteger band);
 
-// on, the sound goes through `gains`, EeveeEqualizerBandCount of them in dB, each within ±12, and the correction;
-// off, it fades back to as it was. with `preventClipping` a limiter catches the peaks the boosts would push over,
-// without it they can clip. applies at once, or as soon as Spotify's output starts.
-void EeveeEqualizerSet(BOOL on, const double *gains, BOOL preventClipping);
+// Current negotiated hardware sample rate in Hz (0 until Spotify's audio output starts).
+double EeveeEqualizerSampleRate(void);
+
+// Latest design generation actually adopted by the render thread.
+uint64_t EeveeEqualizerAppliedGeneration(void);
+
+// Signal a seek/skip/route discontinuity so the render thread drops stale audio rather than fading across it.
+void EeveeEqualizerNotifyDiscontinuity(void);
+
+// on, the sound goes through `gains` (EeveeEqualizerBandCount in dB, +-12), static `preampDB` (-12..+6, combined
+// with correction preamp), and the headphone correction; off, returns to Contract A True Bypass (0 latency).
+// With `preventClipping`, a final 4x+parabolic True-Peak Limiter protects the output. Returns published generation.
+uint64_t EeveeEqualizerSet(BOOL on, const double *gains, double preampDB, BOOL preventClipping);
 
 // the headphone correction under the bands, `count` filters (0 for none; past EeveeEqualizerMaxCorrection the rest
-// are left out), each a kind, a frequency in Hz, a gain in dB and a Q. it only plays while the equalizer is on.
-void EeveeEqualizerSetCorrection(const EeveeEqualizerFilter *kinds, const double *frequencies, const double *gains, const double *qs,
-                                 NSInteger count);
+// are left out), each a kind, a frequency in Hz, a gain in dB and a Q, plus `preampDB` parsed from AutoEq (0 if none).
+// Returns published generation.
+uint64_t EeveeEqualizerSetCorrection(const EeveeEqualizerFilter *kinds, const double *frequencies, const double *gains, const double *qs,
+                                     NSInteger count, double preampDB);
 
-// what `gains` and the correction do, for drawing: `count` points from 20 Hz to 20 kHz into `frequencies`, the
-// bands' response into `decibels` and the correction's into `correction`. returns the most the two together boost
-// anything, in dB (0 or more).
-double EeveeEqualizerCurve(const double *gains, NSInteger count, double *frequencies, double *decibels, double *correction);
+// what `gains`, `preampDB` and the correction do at the negotiated sample rate (or 48 kHz preview if output has not
+// started yet; `*outSampleRate` receives the negotiated rate in Hz or 0 when previewing at 48 kHz): `count` points
+// from 20 Hz up to min(20 kHz, 0.49 * rate) into `frequencies`, the bands' response into `decibels`, the
+// correction's into `correction`, and the combined static response (preamp + bands + correction) into `total`.
+// Returns the highest combined static boost in dB (>= 0).
+double EeveeEqualizerCurve(const double *gains, double preampDB, NSInteger count, double *frequencies,
+                           double *decibels, double *correction, double *total, double * _Nullable outSampleRate);
 
 NS_ASSUME_NONNULL_END

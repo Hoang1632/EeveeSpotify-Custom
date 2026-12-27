@@ -3,12 +3,16 @@
 # EeveeSpotifyReincarnated
 
 **Maintainers:** [jaydenjcpy](https://github.com/jaydenjcpy) & [faroukbmiled](https://github.com/faroukbmiled) & [Mod4](https://github.com/M0d-4) <br />
-**Last Update:** `11/22/26` **Spotify Version:** `9.2.2`
+**Last Update:** `12/1/26` **Spotify Version:** `9.2.2`
 
 This tweak makes Spotify think you have a Premium subscription, granting free listening, just like Spotilife, and provides some additional features like custom lyrics.
 
 > [!NOTE]
 > The original EeveeSpotify repository was disabled due to a [DMCA takedown](https://github.com/github/dmca/blob/master/2025/08/2025-08-14-spotify.md). This repository will not contain IPA packages in the repo itself.
+>
+
+> [!CAUTION]
+> The **only** safe way to install EeveeSpotify is to install from this github repo, the subreddit (r/eeveespotifyipa) or the telegram channel. Every other place is marked as unsafe and is not to be trusted. 
 
 ## Custom Lyrics Support
 

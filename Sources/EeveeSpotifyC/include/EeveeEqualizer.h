@@ -13,6 +13,17 @@ typedef NS_ENUM(NSInteger, EeveeEqualizerFilter) {
     EeveeEqualizerFilterHighShelf,
 };
 
+// Truthful real-time protection status of the render engine's most recent buffer.
+typedef NS_ENUM(NSInteger, EeveeEqualizerProtectionState) {
+    EeveeEqualizerProtectionBypass = 0,
+    EeveeEqualizerProtectionTransitioningDry,
+    EeveeEqualizerProtectionTransitioningProtected,
+    EeveeEqualizerProtectionProtected,
+    EeveeEqualizerProtectionUnprotected,
+    EeveeEqualizerProtectionRouteMismatch,
+    EeveeEqualizerProtectionContentionMuted,
+};
+
 // where the equalizer's log lines go, set once at launch; any thread but the render thread calls it.
 void EeveeEqualizerSetLog(void (^log)(NSString *message));
 
@@ -22,11 +33,17 @@ double EeveeEqualizerFrequency(NSInteger band);
 // Current negotiated hardware sample rate in Hz (0 until Spotify's audio output starts).
 double EeveeEqualizerSampleRate(void);
 
-// Latest design generation accepted by the render thread (may still be transitioning).
+// Latest design generation accepted into targetDesign by the render thread (may still be transitioning).
 uint64_t EeveeEqualizerAcceptedGeneration(void);
 
-// Latest design generation fully applied by the render thread (monotonic, never rolls back).
+// Latest design generation fully reached in steady state by the render thread (monotonic, never rolls back).
 uint64_t EeveeEqualizerAppliedGeneration(void);
+
+// YES iff no fresh design awaits, no transition/invalidation is in progress, and applied == accepted.
+BOOL EeveeEqualizerIsTransitionComplete(void);
+
+// Truthful protection state of the render engine's most recent buffer.
+EeveeEqualizerProtectionState EeveeEqualizerCurrentProtectionState(void);
 
 // Signal a seek/skip/route discontinuity so the render thread drops stale audio rather than fading across it.
 void EeveeEqualizerNotifyDiscontinuity(void);

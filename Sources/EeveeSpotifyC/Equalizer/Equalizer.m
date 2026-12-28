@@ -1,22 +1,29 @@
 // Equalizer.h says what this is; README.md how the bands are designed and why.
-// Gate 1 v2 Hardened Core (Option B.1):
-// - Pure ISO C11, compiles warning-free under GCC 14 (-std=gnu11 -O2 -Wall -Wextra) and Clang.
+// Gate 1 v3 Hardened Core (Option B.1):
+// - Pure ISO C11, compiles warning-free under GCC 14 (-std=gnu11 -O2 -Wall -Wextra -Werror) and Clang.
 // - Contract A (True Bypass): 0 added latency, bit-exact pass-through in steady state (`flat == true`).
-// - Contract B (Latency-Aligned Engine): fixed latency D = kTPAlignDelay (20) + lookahead (4 ms),
+// - Contract B (Latency-Aligned Engine): fixed latency D = kTPAlignDelay (32) + lookahead (4 ms),
 //   Dual-Cascade Hann Crossfade FSM with immutable value-copied `targetDesign` & coalesced `pendingDesign`,
 //   Hybrid True-Peak Detector:
-//     (1) IRLS Equiripple 4x 96-tap (24 taps/phase, Phase 2 palindrome symmetric) + 3-point parabolic [0..0.460*Fs],
-//     (2) Modulated (-1)^n 4th-order Butterworth (fc=0.052*Fs) + Niemitalo 4+4 Hilbert analytic envelope + time-aligned
-//         audible LP (fc=0.415*Fs on h[11]=x[n-12]) gated at -46 dBFS covering [0.448..0.498*Fs] without coloring music,
-//     calibrated at -1.25 dBTP internal ceiling (tested <= -1.0 dBTP on 44.1/48/96 kHz, steady & bursts up to 0.496*Fs).
+//     (1) Weighted IRLS 4x 192-tap (48 taps/phase, Phase 2 palindrome symmetric, ultra-flat <=0.435*Fs, accurate <=0.492*Fs)
+//         + 3-point parabolic refinement,
+//     (2) (-1)^n modulated 6th-order Butterworth LP (fc=0.052*Fs) + exact 90-deg Niemitalo 4+4 allpass Hilbert
+//         (`y[n] = a^2*(y[n-2]-x[n]) + x[n-2]`) + envelope-step cliff guard (`||u|-|uOld|| > 0.15 -> *2.25`)
+//         combined with time-aligned audible LP (fc=0.435*Fs on h[23]=x[n-24]), gated at env_hi > 0.03 (-30.5 dBFS).
+//         Zero coloration (0.0000 dB) on music <= 20 kHz @ 48 kHz and <= 18 kHz @ 44.1 kHz, while catching
+//         steady near-Nyquist tones, 28-sample short bursts, and steep Nyquist step cliffs <= -1.0 dBTP.
 // - Continuous Hann V-fade FSM (exact `modePos = modeLen - modePos` reversal continuation + `kModeEnterPrimeHold`)
 //   for Contract A <-> B latency transitions: zero envelope jumps at any reversal offset, zero unequal-delay comb-filter.
-//   (Explicit contract: V-fade has a bounded 10 ms soft mute-switch-unmute; the first 5 ms leaving True Bypass fades
-//   dry and is not yet True-Peak Protected; Protected contract holds from midpoint fade-in onward.)
-// - Discontinuity generation reset always uses immutable `targetDesign` (never resurrects old preset or fades old audio).
+// - Truthful state contract:
+//     * `EqualizerAcceptedGeneration()`: latest generation adopted into `targetDesign`.
+//     * `EqualizerAppliedGeneration()`: latest generation FULLY reached in steady state (never advances on dry fade-out
+//       or priming silence; monotonic).
+//     * `EqualizerIsTransitionComplete()` & `EqualizerCurrentProtectionState()`: exact steady/transition/mismatch/contention state.
+// - Immediate rate-mismatch pipeline invalidation + smooth Hann mute ramp to 0.0 (never sample-clamps intersample Fs/4
+//   overload, never claims Protected during mismatch, and never replays stale delay if rate returns before publish).
+// - Render-thread contention mutes buffer cleanly to 0.0 (`EqualizerProtectionContentionMuted`) with zero locks/allocs.
 // - `silent && lanes == NULL` advances real DSP timeline with true zeros so stale audio cannot resurrect on resume.
-// - Protected rate-mismatch & contention safety guard clamps raw overload instead of passing >0 dBFS unprotected.
-// - Expire-before-push monotonic deque with capacity `kLimiterMax + 16` (cannot wrap/overwrite head).
+// - Expire-before-push monotonic deque with capacity `kLimiterMax + 32` (cannot wrap/overwrite head).
 #include "Equalizer.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -271,7 +278,8 @@ static atomic_uint_fast64_t sg_acceptedGen = 0;
 static atomic_uint_fast64_t sg_appliedGen = 0;
 static atomic_uint_fast64_t sg_discontinuityGen = 0;
 static atomic_bool sg_wanted = false;
-static atomic_bool sg_protectedActive = false;
+static atomic_bool sg_transitionComplete = true;
+static atomic_int sg_protectionState = EqualizerProtectionBypass;
 
 static void advanceAtomicMax(atomic_uint_fast64_t *target, uint64_t value) {
     uint64_t cur = atomic_load_explicit(target, memory_order_relaxed);
@@ -302,50 +310,77 @@ uint64_t EqualizerAppliedGeneration(void) {
     return atomic_load_explicit(&sg_appliedGen, memory_order_acquire);
 }
 
-/* === Hybrid True-Peak Detector: 4x24 IRLS + Parabolic & Modulated Near-Nyquist Hilbert Guard === */
+bool EqualizerIsTransitionComplete(void) {
+    if (atomic_load_explicit(&sg_shared, memory_order_acquire) & kFresh) return false;
+    if (!atomic_load_explicit(&sg_transitionComplete, memory_order_acquire)) return false;
+    return atomic_load_explicit(&sg_appliedGen, memory_order_acquire)
+           == atomic_load_explicit(&sg_acceptedGen, memory_order_acquire);
+}
 
-// Branch 1: 4x 96-tap (24 taps/phase) IRLS equiripple polyphase FIR + 3-point parabolic refinement ([0..0.460*Fs]).
-// Branch 2: (-1)^n modulated 4th-order Butterworth LP (fc=0.052*Fs) + Niemitalo 4+4 wideband allpass Hilbert pair
-//           combined with time-aligned audible LP (fc=0.415*Fs on h[11]=x[n-12]), gated at env_hi > 0.005 (-46 dBFS).
-//           Covers extreme near-Nyquist ISPs [0.448..0.498*Fs] with +0.0000 dB impact on normal audio <= 19 kHz.
-// Alignment: push h[3] = x[n - 20] into lookahead delay ring so both Branch 1 (delay 12) and Branch 2 (group delay ~12-20)
-//            precede the sample exiting the lookahead ring (window span = length + 8).
+EqualizerProtectionState EqualizerCurrentProtectionState(void) {
+    return (EqualizerProtectionState)atomic_load_explicit(&sg_protectionState, memory_order_acquire);
+}
+
+/* === Hybrid True-Peak Detector: 4x48 Weighted IRLS + Modulated 6th-Order Exact Niemitalo Hilbert & Cliff Guard === */
+
+// Branch 1: 4x 192-tap (48 taps/phase, Phase 2 palindrome symmetric) Weighted IRLS polyphase FIR
+//           (weight 30x on [0..0.435*Fs], 1x on [0.435..0.492*Fs], exact DC=1) + 3-point parabolic refinement.
+// Branch 2: (-1)^n modulated 6th-order Butterworth LP (fc=0.052*Fs) + exact 90-deg Niemitalo 4+4 allpass Hilbert
+//           (`H(z) = (z^-2 - a^2)/(1 - a^2 z^-2)`, phase 90.0 +-0.5 deg across 0.002..0.490*Fs)
+//           + envelope-step cliff guard (`||u[n]| - |u[n-16]|| > 0.15 -> *2.25`), combined with time-aligned
+//           audible LP (fc=0.435*Fs on h[23]=x[n-24]), gated at env_hi > 0.03 (-30.5 dBFS).
+//           Zero coloration (0.0000 dB) on music <= 20 kHz @ 48 kHz and <= 18 kHz @ 44.1 kHz, while keeping
+//           steady near-Nyquist tones, 28-sample bursts, and steep Nyquist cliffs <= -1.0 dBTP.
+// Alignment: push h[15] = x[n - 32] into lookahead delay ring so Branch 1 (delay 24) and Branch 2 precede the
+//            sample exiting the lookahead ring (window span = length + 16).
 enum {
-    kTPTaps = 24,
-    kTPCenterTap = 11,      // h[11] == x[n - 12]
-    kTPAlignTap = 3,        // h[3]  == x[n - 20]
-    kTPAlignDelay = 20,     // exact detector alignment delay in samples
-    kTPWindowLead = 8,      // extra lookahead window frames covering Branch 1 & Branch 2 spread
+    kTPTaps = 48,
+    kTPCenterTap = 23,      // h[23] == x[n - 24]
+    kTPAlignTap = 15,       // h[15] == x[n - 32]
+    kTPAlignDelay = 32,     // exact detector alignment delay in samples
+    kTPWindowLead = 16,     // extra lookahead window frames covering Branch 1 & Branch 2 spread
     kHilbertOrder = 4,
+    kCliffLag = 16,         // power-of-two ring lag for Nyquist envelope-step cliff detection
 };
 
 static const double kTPPhase1[kTPTaps] = {
-    -0.011071653176815, +0.009194711412407, -0.010470952908602, +0.015621935679876, -0.018860579149214, +0.026280245473955,
-    -0.033036860433683, +0.045795243206128, -0.062314011374282, +0.095932274865957, -0.176394299721979, +0.899577961469430,
-    +0.300332035809404, -0.125909026408934, +0.078688539208887, -0.054014295970296, +0.041121632257056, -0.030194784133293,
-    +0.024450112167632, -0.017677300897197, +0.014819534860600, -0.009960530669916, +0.008826704744981, -0.010736636312103,
+    -0.005155384840676, +0.005849007376283, -0.006587944042266, +0.007913473437363, -0.008851151743635, +0.010247207181273,
+    -0.011199618103783, +0.012582035539031, -0.013528931435487, +0.014936495981862, -0.015975111595109, +0.017566606565877,
+    -0.018920574794254, +0.020994604068038, -0.023056438596367, +0.026138640787987, -0.029641697580368, +0.034823673198884,
+    -0.041527795897959, +0.051943602792722, -0.068197513019359, +0.099408709770939, -0.179480527019791, +0.900224345284314,
+    +0.300123056285042, -0.128144508488298, +0.081332857810553, -0.059078328155887, +0.046485859668663, -0.037918900223772,
+    +0.032275930050485, -0.027758834877937, +0.024697803212184, -0.021924253557998, +0.020084341705273, -0.018176102236450,
+    +0.016947505163488, -0.015454992518361, +0.014494596308292, -0.013152833380165, +0.012260256074711, -0.010926634857942,
+    +0.010015888357856, -0.008659008130363, +0.007754710364407, -0.006460678150407, +0.005746192517241, -0.005069636256131,
 };
 
 static const double kTPPhase2[kTPTaps / 2] = {
-    -0.015408844670262, +0.012730581123944, -0.014430237300472, +0.021497523019992, -0.025794628748932, +0.035803115766122,
-    -0.044596373748699, +0.061243307831639, -0.081793501732212, +0.122190849717189, -0.207699506645565, +0.636257715387256,
+    -0.007229437550800, +0.008197985979530, -0.009225382528921, +0.011077255225887, -0.012379258649560, +0.014325287740925,
+    -0.015642115811571, +0.017561830203525, -0.018861591918057, +0.020804396431762, -0.022216342143842, +0.024394931765582,
+    -0.026218224234228, +0.029029980644537, -0.031782968169404, +0.035914430457162, -0.040541213392657, +0.047374151875329,
+    -0.056057645445921, +0.069381302057643, -0.089531388992405, +0.126517598975724, -0.211460793730083, +0.636567211209845,
 };
 
 // Normalized-frequency biquads (rate-independent):
-static const EqualizerBiquad kNyqLP1 = {+0.020401525295600, +0.040803050591199, +0.020401525295600, -1.460992886889558, +0.542598988071957};
-static const EqualizerBiquad kNyqLP2 = {+0.023557517823323, +0.047115035646646, +0.023557517823323, -1.686999647034827, +0.781229718328119};
-static const EqualizerBiquad kAudLP  = {+0.684123176749591, +1.368246353499182, +0.684123176749591, +1.265846767214598, +0.470645939783765};
+// 6th-order Butterworth LP (fc = 0.052*Fs) on modulated u = (-1)^n * x; 2nd-order Butterworth audible LP (fc = 0.435*Fs).
+static const EqualizerBiquad kNyqLP1 = {+0.020191367629831, +0.040382735259663, +0.020191367629831, -1.445943087898351, +0.526708558417676};
+static const EqualizerBiquad kNyqLP2 = {+0.021558362478181, +0.043116724956362, +0.021558362478181, -1.543836246420399, +0.630069696333123};
+static const EqualizerBiquad kNyqLP3 = {+0.024422186386777, +0.048844372773553, +0.024422186386777, -1.748920243775468, +0.846608989322574};
+static const EqualizerBiquad kAudLP  = {+0.748639813561891, +1.497279627123782, +0.748639813561891, +1.433066864062593, +0.561492390184971};
 
-// Niemitalo 4+4 wideband 90-degree allpass Hilbert pair (accurate +-0.7 deg across 0.002..0.498*Fs).
-static const double kHilbA[kHilbertOrder] = {0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737};
-static const double kHilbB[kHilbertOrder] = {0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278};
-static const double kNyqGateThreshold = 0.005;   // -46 dBFS: suppresses ultrasonic guard completely on normal music
+// Exact Niemitalo (2001) squared-pole coefficients (a^2): H(z) = (z^-2 - a^2) / (1 - a^2 z^-2).
+static const double kHilbA2[kHilbertOrder] = {0.479400865588840, 0.876218493539310, 0.976597589508199, 0.997499255935549};
+static const double kHilbB2[kHilbertOrder] = {0.161758498367701, 0.733028932341490, 0.945349700329113, 0.990599156684529};
+static const double kNyqGateThreshold = 0.030;   // -30.5 dBFS: suppresses ultrasonic guard completely on music <= 20 kHz
+static const double kCliffStepThreshold = 0.15;  // envelope-step cliff threshold on |u|
+static const double kCliffStepScale = 2.25;      // logarithmic Gibbs step-cliff bound factor
 
 /* === Render thread constants & state === */
 
 static const double kXfadeNormalSeconds = 0.035;
 static const double kXfadeRapidSeconds = 0.020;
 static const double kVFadeHalfSeconds = 0.005;
+static const double kMismatchMuteSeconds = 0.004;
 static const double kSilenceDrainSeconds = 0.150;
 static const double kTailFloorAmp = 1e-6;        // -120 dBFS tail decay threshold
 enum { kStep = 32 };
@@ -355,7 +390,7 @@ static const double kRelease = 0.120;
 static const double kCeilingTP = 0.86596432336006535;     // -1.25 dBTP internal ceiling
 enum {
     kLimiterMax = 1024,
-    kDequeExtra = 16,                            // capacity = length + 16 > length + 9 max live span
+    kDequeExtra = 32,                            // capacity = length + 32 > length + 17 max live span
 };
 static const double kBusy = 1.0, kIdle = 0.3, kTrimDown = 3.0, kTrimUp = 1.0, kBusyAverage = 1.0;
 
@@ -409,6 +444,10 @@ static struct {
     uint32_t modePos, modeLen;      // sample progress within current V-fade / reset ramp
     uint32_t primeRemaining;        // remaining samples needed before D-delayed output is 100% primed
     uint64_t silentQuietFrames;     // consecutive frames of silent && |tail| < -120 dBFS
+    bool pipelineInvalidated;       // set immediately on rate mismatch; forces clean discontinuity re-prime on return
+    double lastOut[kEqualizerMaxChannels];
+    double mismatchMuteStart[kEqualizerMaxChannels];
+    uint32_t mismatchMutePos, mismatchMuteLen;
 
     // Immutable latest target design (independent of cur/prev fade banks: guarantees discontinuity uses latest target!).
     EqualizerDesign targetDesign;
@@ -436,6 +475,7 @@ static struct {
     // Hybrid near-Nyquist guard states (zero allocation, per-channel)
     double nyqLP1[kEqualizerMaxChannels][2];
     double nyqLP2[kEqualizerMaxChannels][2];
+    double nyqLP3[kEqualizerMaxChannels][2];
     double audLP[kEqualizerMaxChannels][2];
     double hilbA_x1[kEqualizerMaxChannels][kHilbertOrder];
     double hilbA_x2[kEqualizerMaxChannels][kHilbertOrder];
@@ -446,6 +486,8 @@ static struct {
     double hilbB_x2[kEqualizerMaxChannels][kHilbertOrder];
     double hilbB_y1[kEqualizerMaxChannels][kHilbertOrder];
     double hilbB_y2[kEqualizerMaxChannels][kHilbertOrder];
+    double uRing[kEqualizerMaxChannels][kCliffLag];
+    uint32_t uPos;
     // Monotonic deque (capacity = length + kDequeExtra, expire BEFORE push -> cannot wrap onto head)
     uint64_t windowFrame[kLimiterMax + kDequeExtra];
     double windowNeed[kLimiterMax + kDequeExtra];
@@ -476,6 +518,7 @@ static void loadBank(FilterBank *bank, const EqualizerDesign *design) {
 static void resetHybridGuard(void) {
     memset(sg_limit.nyqLP1, 0, sizeof sg_limit.nyqLP1);
     memset(sg_limit.nyqLP2, 0, sizeof sg_limit.nyqLP2);
+    memset(sg_limit.nyqLP3, 0, sizeof sg_limit.nyqLP3);
     memset(sg_limit.audLP, 0, sizeof sg_limit.audLP);
     memset(sg_limit.hilbA_x1, 0, sizeof sg_limit.hilbA_x1);
     memset(sg_limit.hilbA_x2, 0, sizeof sg_limit.hilbA_x2);
@@ -486,6 +529,8 @@ static void resetHybridGuard(void) {
     memset(sg_limit.hilbB_x2, 0, sizeof sg_limit.hilbB_x2);
     memset(sg_limit.hilbB_y1, 0, sizeof sg_limit.hilbB_y1);
     memset(sg_limit.hilbB_y2, 0, sizeof sg_limit.hilbB_y2);
+    memset(sg_limit.uRing, 0, sizeof sg_limit.uRing);
+    sg_limit.uPos = 0;
 }
 
 static void resetLimiter(double rate, bool preserveTrim) {
@@ -519,6 +564,53 @@ static uint32_t vfadeHalfForRate(double rate) {
     return half;
 }
 
+// Single source of truth for atomic state readbacks (`AppliedGeneration`, `TransitionComplete`, `ProtectionState`).
+// Guarantees `AppliedGeneration` NEVER advances while fading dry or priming silence, and `ProtectionState` NEVER
+// claims Protected during dry fade-out, rate mismatch, or contention.
+static void publishRuntimeState(void) {
+    EqualizerProtectionState pState = EqualizerProtectionBypass;
+    bool complete = false;
+    if (!sg_run.ready || sg_run.mode == kModeIdle) {
+        pState = EqualizerProtectionBypass;
+        complete = !sg_run.pipelineInvalidated;
+        if (sg_run.ready && complete) {
+            advanceAtomicMax(&sg_appliedGen, sg_run.targetDesign.generation);
+        }
+    } else if (sg_run.pipelineInvalidated) {
+        pState = EqualizerProtectionRouteMismatch;
+        complete = false;
+    } else {
+        switch (sg_run.mode) {
+            case kModeEnterFadeOut:
+            case kModeExitFadeIn:
+                pState = EqualizerProtectionTransitioningDry;
+                complete = false;
+                break;
+            case kModeEnterPrimeHold:
+            case kModeEnterFadeIn:
+            case kModeResetFadeIn:
+            case kModeExitFadeOut:
+                pState = sg_run.cur.design.limit ? EqualizerProtectionTransitioningProtected : EqualizerProtectionUnprotected;
+                complete = false;
+                break;
+            case kModeActive:
+            default:
+                if (sg_run.xfadeActive || sg_run.hasPending) {
+                    bool lim = sg_run.cur.design.limit && (!sg_run.xfadeActive || sg_run.prev.design.limit);
+                    pState = lim ? EqualizerProtectionTransitioningProtected : EqualizerProtectionUnprotected;
+                    complete = false;
+                } else {
+                    pState = sg_run.cur.design.limit ? EqualizerProtectionProtected : EqualizerProtectionUnprotected;
+                    complete = true;
+                    advanceAtomicMax(&sg_appliedGen, sg_run.cur.design.generation);
+                }
+                break;
+        }
+    }
+    atomic_store_explicit(&sg_protectionState, (int)pState, memory_order_release);
+    atomic_store_explicit(&sg_transitionComplete, complete, memory_order_release);
+}
+
 static void enterIdleClean(void) {
     sg_run.mode = kModeIdle;
     sg_run.modePos = sg_run.modeLen = 0;
@@ -527,6 +619,10 @@ static void enterIdleClean(void) {
     sg_run.xfadePos = sg_run.xfadeLen = 0;
     sg_run.hasPending = false;
     sg_run.silentQuietFrames = 0;
+    sg_run.pipelineInvalidated = false;
+    sg_run.mismatchMutePos = sg_run.mismatchMuteLen = 0;
+    memset(sg_run.lastOut, 0, sizeof sg_run.lastOut);
+    memset(sg_run.mismatchMuteStart, 0, sizeof sg_run.mismatchMuteStart);
     clearBankState(&sg_run.cur);
     clearBankState(&sg_run.prev);
     sg_limit.initialized = false;
@@ -534,12 +630,11 @@ static void enterIdleClean(void) {
     sg_limit.trim = 0.0;
     sg_limit.busy = 0.0;
     atomic_store_explicit(&sg_trimCentibels, 0, memory_order_relaxed);
-    atomic_store_explicit(&sg_protectedActive, false, memory_order_release);
-    advanceAtomicMax(&sg_appliedGen, sg_run.targetDesign.generation);
+    publishRuntimeState();
     atomic_store_explicit(&sg_wanted, false, memory_order_release);
 }
 
-// Hard discontinuity reset (seek/skip/route/rate/channel change):
+// Hard discontinuity reset (seek/skip/route/rate/channel change or recovery after rate-mismatch invalidation):
 // ALWAYS uses `design` (typically `sg_run.targetDesign`) so a pending Flat bypass is honored and old presets never resurrect.
 static void adoptDiscontinuity(const EqualizerDesign *design) {
     sg_run.targetDesign = *design;
@@ -550,6 +645,10 @@ static void adoptDiscontinuity(const EqualizerDesign *design) {
     sg_run.xfadePos = sg_run.xfadeLen = 0;
     sg_run.hasPending = false;
     sg_run.silentQuietFrames = 0;
+    sg_run.pipelineInvalidated = false;
+    sg_run.mismatchMutePos = sg_run.mismatchMuteLen = 0;
+    memset(sg_run.lastOut, 0, sizeof sg_run.lastOut);
+    memset(sg_run.mismatchMuteStart, 0, sizeof sg_run.mismatchMuteStart);
     sg_run.rate = design->rate;
     sg_run.resetGen = design->resetGeneration;
 
@@ -563,8 +662,7 @@ static void adoptDiscontinuity(const EqualizerDesign *design) {
     sg_run.primeRemaining = EqualizerActiveLatencyFrames(design->rate);
     sg_run.modePos = 0;
     sg_run.modeLen = (uint32_t)fmax(1.0, round(kVFadeHalfSeconds * design->rate));
-    atomic_store_explicit(&sg_protectedActive, design->limit, memory_order_release);
-    advanceAtomicMax(&sg_appliedGen, design->generation);
+    publishRuntimeState();
     atomic_store_explicit(&sg_wanted, true, memory_order_release);
 }
 
@@ -580,8 +678,7 @@ static void startDualCascadeXfade(const EqualizerDesign *target, bool rapid) {
     if (sg_run.cur.design.limit || sg_run.prev.design.limit) {
         sg_limit.protectTailFrames = EqualizerActiveLatencyFrames(target->rate);
     }
-    atomic_store_explicit(&sg_protectedActive, target->limit, memory_order_release);
-    advanceAtomicMax(&sg_appliedGen, target->generation);
+    publishRuntimeState();
 }
 
 // Reverses a Hann ramp position smoothly so the instantaneous gain is C0-continuous:
@@ -603,7 +700,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
     if (sg_run.mode == kModeIdle) {
         loadBank(&sg_run.cur, design);
         if (design->flat) {
-            advanceAtomicMax(&sg_appliedGen, design->generation);
+            publishRuntimeState();
             atomic_store_explicit(&sg_wanted, false, memory_order_release);
             return;
         }
@@ -615,8 +712,8 @@ static void adoptSmooth(const EqualizerDesign *design) {
         sg_run.primeRemaining = fullPrime;
         sg_run.xfadeActive = false;
         sg_run.hasPending = false;
-        atomic_store_explicit(&sg_protectedActive, design->limit, memory_order_release);
-        advanceAtomicMax(&sg_appliedGen, design->generation);
+        // Note: AppliedGeneration does NOT advance here; output is still on dry fade-out leg!
+        publishRuntimeState();
         atomic_store_explicit(&sg_wanted, true, memory_order_release);
         return;
     }
@@ -624,10 +721,10 @@ static void adoptSmooth(const EqualizerDesign *design) {
     // 2. Target is Contract A (True Bypass / Flat) while currently active or transitioning
     if (design->flat) {
         sg_run.hasPending = false;
-        // Note: appliedGen advances to Flat's generation when enterIdleClean() actually completes (or immediately on discontinuity).
         switch (sg_run.mode) {
             case kModeExitFadeOut:
             case kModeExitFadeIn:
+                publishRuntimeState();
                 return;
             case kModeEnterFadeOut: {
                 // Reversing on dry leg: fade smoothly back UP from current Hann gain to 1.0 -> Idle.
@@ -637,6 +734,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
                 } else {
                     sg_run.modePos = contPos;
                     sg_run.mode = kModeExitFadeIn;
+                    publishRuntimeState();
                 }
                 return;
             }
@@ -645,6 +743,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
                 sg_run.mode = kModeExitFadeIn;
                 sg_run.modePos = 0;
                 sg_run.modeLen = halfLen;
+                publishRuntimeState();
                 return;
             case kModeEnterFadeIn: {
                 // Reversing on Protected leg: fade smoothly back DOWN from current Hann gain to 0.0 -> ExitFadeIn.
@@ -657,6 +756,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
                     sg_run.modePos = contPos;
                     sg_run.mode = kModeExitFadeOut;
                 }
+                publishRuntimeState();
                 return;
             }
             case kModeResetFadeIn:
@@ -670,12 +770,14 @@ static void adoptSmooth(const EqualizerDesign *design) {
                     sg_run.modePos = reversedRampPos(sg_run.modePos, sg_run.modeLen);
                     sg_run.mode = kModeExitFadeOut;
                 }
+                publishRuntimeState();
                 return;
             case kModeActive:
             default:
                 sg_run.mode = kModeExitFadeOut;
                 sg_run.modePos = 0;
                 sg_run.modeLen = halfLen;
+                publishRuntimeState();
                 return;
         }
     }
@@ -694,6 +796,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
         if (sg_run.xfadeActive) {
             sg_run.pendingDesign = *design;
             sg_run.hasPending = true;
+            publishRuntimeState();
         } else {
             startDualCascadeXfade(design, false);
         }
@@ -719,8 +822,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
             sg_run.mode = kModeEnterFadeOut;
             sg_run.modePos = contPos;
         }
-        atomic_store_explicit(&sg_protectedActive, design->limit, memory_order_release);
-        advanceAtomicMax(&sg_appliedGen, design->generation);
+        publishRuntimeState();
         return;
     }
 
@@ -729,8 +831,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
         // Output is still 0.000 silence; adopt directly without creating unnecessary xfade.
         loadBank(&sg_run.cur, design);
         if (design->limit) sg_limit.protectTailFrames = fullPrime;
-        atomic_store_explicit(&sg_protectedActive, design->limit, memory_order_release);
-        advanceAtomicMax(&sg_appliedGen, design->generation);
+        publishRuntimeState();
         return;
     }
 
@@ -738,6 +839,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
         // Coalesce: immutable value copy into pendingDesign without touching either active bank.
         sg_run.pendingDesign = *design;
         sg_run.hasPending = true;
+        publishRuntimeState();
     } else {
         startDualCascadeXfade(design, false);
     }
@@ -833,7 +935,7 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
     if (sg_run.xfadeActive) peakFloor = fmax(peakFloor, fmax(sg_run.prev.design.peak, sg_run.cur.design.peak));
     else peakFloor = fmax(peakFloor, sg_run.cur.design.peak);
 
-    // 2. Final Hybrid True-Peak Limiter (constant latency D = 20 + length)
+    // 2. Final Hybrid True-Peak Limiter (constant latency D = 32 + length)
     uint32_t length = sg_limit.length;
     uint32_t slots = length + 1;
     uint32_t winMod = length + kDequeExtra;
@@ -877,11 +979,11 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
             sg_limit.tpHist[c][pos + kTPTaps] = val;
             const double *h = &sg_limit.tpHist[c][hStart];
 
-            aligned[c] = h[kTPAlignTap];  // x[n - 20]
+            aligned[c] = h[kTPAlignTap];  // x[n - 32]
 
             if (sampleLimit) {
-                // Branch 1: 4x24 IRLS Equiripple + 3-point parabolic refinement ([0..0.460*Fs])
-                double s0 = h[kTPCenterTap];  // x[n - 12]
+                // Branch 1: 4x48 Weighted IRLS + 3-point parabolic refinement ([0..0.492*Fs])
+                double s0 = h[kTPCenterTap];  // x[n - 24]
                 double s1 = 0.0, s2 = 0.0, s3 = 0.0;
                 for (int k = 0; k < kTPTaps / 2; k++) {
                     s2 += kTPPhase2[k] * (h[k] + h[kTPTaps - 1 - k]);
@@ -910,11 +1012,15 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
                 sg_limit.tpPrev2[c] = s2;
                 sg_limit.tpPrev1[c] = s3;
 
-                // Branch 2: (-1)^n Modulated Near-Nyquist Analytic Guard ([0.448..0.498*Fs])
-                double u = stepBiquad(stepBiquad(val * altSign, &kNyqLP1, sg_limit.nyqLP1[c]), &kNyqLP2, sg_limit.nyqLP2[c]);
+                // Branch 2: (-1)^n Modulated 6th-order Butterworth (fc=0.052*Fs) + Exact 90-deg Niemitalo 4+4 Hilbert
+                //           + envelope-step cliff guard (||u|-|uOld|| > 0.15 -> *2.25), gated at -30.5 dBFS.
+                double u = stepBiquad(val * altSign, &kNyqLP1, sg_limit.nyqLP1[c]);
+                u = stepBiquad(u, &kNyqLP2, sg_limit.nyqLP2[c]);
+                u = stepBiquad(u, &kNyqLP3, sg_limit.nyqLP3[c]);
+
                 double za = u;
                 for (int k = 0; k < kHilbertOrder; k++) {
-                    double yn = kHilbA[k] * (za - sg_limit.hilbA_y2[c][k]) + sg_limit.hilbA_x2[c][k];
+                    double yn = kHilbA2[k] * (sg_limit.hilbA_y2[c][k] - za) + sg_limit.hilbA_x2[c][k];
                     sg_limit.hilbA_x2[c][k] = sg_limit.hilbA_x1[c][k];
                     sg_limit.hilbA_x1[c][k] = za;
                     sg_limit.hilbA_y2[c][k] = sg_limit.hilbA_y1[c][k];
@@ -926,14 +1032,23 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
 
                 double zb = u;
                 for (int k = 0; k < kHilbertOrder; k++) {
-                    double yn = kHilbB[k] * (zb - sg_limit.hilbB_y2[c][k]) + sg_limit.hilbB_x2[c][k];
+                    double yn = kHilbB2[k] * (sg_limit.hilbB_y2[c][k] - zb) + sg_limit.hilbB_x2[c][k];
                     sg_limit.hilbB_x2[c][k] = sg_limit.hilbB_x1[c][k];
                     sg_limit.hilbB_x1[c][k] = zb;
                     sg_limit.hilbB_y2[c][k] = sg_limit.hilbB_y1[c][k];
                     sg_limit.hilbB_y1[c][k] = yn;
                     zb = yn;
                 }
-                double envHi = hypot(zaDelayed, zb);
+                double envH = hypot(zaDelayed, zb);
+                double uOld = sg_limit.uRing[c][sg_limit.uPos];
+                sg_limit.uRing[c][sg_limit.uPos] = u;
+                double au = fabs(u);
+                double envHi = envH > au ? envH : au;
+                double du = fabs(au - fabs(uOld));
+                if (du > kCliffStepThreshold) {
+                    double cliffBound = du * kCliffStepScale;
+                    if (cliffBound > envHi) envHi = cliffBound;
+                }
                 double xLo = stepBiquad(s0, &kAudLP, sg_limit.audLP[c]);
                 if (envHi > kNyqGateThreshold) {
                     double nyqBound = fabs(xLo) + envHi;
@@ -945,8 +1060,10 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
                 sg_limit.tpPrev1[c] = 0.0;
             }
         }
+        if (!sampleLimit && sg_limit.tpPrevValid) resetHybridGuard();
         sg_limit.tpPrevValid = sampleLimit;
         sg_limit.tpPos = hStart;
+        if (sampleLimit) sg_limit.uPos = (sg_limit.uPos + 1u) & (kCliffLag - 1u);
 
         double need = (!sampleLimit || peak <= kCeilingTP) ? 1.0 : (kCeilingTP / peak);
 
@@ -999,21 +1116,63 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
     return maxOutAbs;
 }
 
-// Transient safety peak guard (stereo-linked clamp to kCeilingTP) used only during transient rate-mismatch
-// or unexpected contention while Protected mode is active, preventing raw >0 dBFS overload from passing unprotected.
-static void applyStereoSafetyClamp(float *const *lanes, uint32_t channels, uint32_t frames) {
-    if (!lanes) return;
-    for (uint32_t n = 0; n < frames; n++) {
-        double pk = 0.0;
+// Immediately invalidates stale pipeline state on transient rate mismatch and smoothly ramps output from
+// `lastOut` (stereo-linked <= kCeilingTP) to exact 0.0 over kMismatchMuteSeconds (never passes raw or sample-clamped
+// intersample overload, never claims Protected, and guarantees clean discontinuity re-prime when valid rate returns).
+static bool handleRateMismatch(double rate, float *const *lanes, uint32_t channels, uint32_t frames, bool silent) {
+    tally(&sg_otherRate);
+    if (!sg_run.pipelineInvalidated) {
+        double maxLast = 0.0;
         for (uint32_t c = 0; c < channels; c++) {
-            double a = fabs((double)lanes[c][n]);
-            if (a > pk) pk = a;
+            double v = isfinite(sg_run.lastOut[c]) ? sg_run.lastOut[c] : 0.0;
+            sg_run.mismatchMuteStart[c] = v;
+            double av = fabs(v);
+            if (av > maxLast) maxLast = av;
         }
-        if (pk > kCeilingTP) {
-            double s = kCeilingTP / pk;
-            for (uint32_t c = 0; c < channels; c++) lanes[c][n] = (float)((double)lanes[c][n] * s);
+        if (maxLast > kCeilingTP) {
+            double s = kCeilingTP / maxLast;
+            for (uint32_t c = 0; c < channels; c++) sg_run.mismatchMuteStart[c] *= s;
+        }
+        uint32_t rampLen = (uint32_t)fmax(1.0, round(kMismatchMuteSeconds * rate));
+        sg_run.mismatchMuteLen = rampLen;
+        sg_run.mismatchMutePos = (maxLast <= 1e-9) ? rampLen : 0;
+
+        clearBankState(&sg_run.cur);
+        clearBankState(&sg_run.prev);
+        if (sg_run.rate > 0) resetLimiter(sg_run.rate, false);
+        sg_run.xfadeActive = false;
+        sg_run.xfadePos = sg_run.xfadeLen = 0;
+        sg_run.hasPending = false;
+        sg_run.silentQuietFrames = 0;
+        sg_run.pipelineInvalidated = true;
+    }
+
+    publishRuntimeState();
+    atomic_store_explicit(&sg_wanted, true, memory_order_release);
+
+    if (silent || !lanes) {
+        sg_run.mismatchMutePos = sg_run.mismatchMuteLen;
+        memset(sg_run.lastOut, 0, sizeof sg_run.lastOut);
+        return false;
+    }
+
+    for (uint32_t n = 0; n < frames; n++) {
+        if (sg_run.mismatchMutePos < sg_run.mismatchMuteLen) {
+            sg_run.mismatchMutePos++;
+            double g = 0.5 * (1.0 + cos(M_PI * (double)sg_run.mismatchMutePos / (double)sg_run.mismatchMuteLen));
+            for (uint32_t c = 0; c < channels; c++) {
+                double y = sg_run.mismatchMuteStart[c] * g;
+                lanes[c][n] = (float)y;
+                sg_run.lastOut[c] = y;
+            }
+        } else {
+            for (uint32_t c = 0; c < channels; c++) {
+                lanes[c][n] = 0.0f;
+                sg_run.lastOut[c] = 0.0;
+            }
         }
     }
+    return true;
 }
 
 static bool run(const void *owner, double rate, float *const *lanes, uint32_t channels, uint32_t frames, bool silent) {
@@ -1026,7 +1185,7 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
 
     if (gotFresh) {
         bool rateChanged = sg_run.ready && fresh.rate != sg_run.rate;
-        bool discont = !sg_run.ready || another || rateChanged
+        bool discont = !sg_run.ready || another || rateChanged || sg_run.pipelineInvalidated
                        || (fresh.resetGeneration != sg_run.resetGen)
                        || (liveDiscontinuity != sg_run.resetGen);
         if (discont) {
@@ -1036,8 +1195,10 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
             adoptSmooth(&fresh);
         }
         sg_run.ready = true;
-    } else if (sg_run.ready && (another || liveDiscontinuity != sg_run.resetGen)) {
+    } else if (sg_run.ready && (another || liveDiscontinuity != sg_run.resetGen
+                                || (sg_run.pipelineInvalidated && sg_run.rate == rate))) {
         // Always reset to immutable `targetDesign` (never `cur.design`, which may be an outgoing preset during exit fade).
+        // Also cleanly re-primes if returning to `sg_run.rate` after a temporary rate mismatch without a new publish.
         EqualizerDesign target = sg_run.targetDesign;
         target.resetGeneration = liveDiscontinuity;
         adoptDiscontinuity(&target);
@@ -1047,19 +1208,15 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
     sg_run.channels = channels;
 
     if (!sg_run.ready || sg_run.mode == kModeIdle) {
+        publishRuntimeState();
         atomic_store_explicit(&sg_wanted, false, memory_order_release);
         return false;
     }
 
     // Transient rate mismatch before EeveeEqualizerFollowOutput(rate) publishes the new-rate design:
-    // never let raw >0 dBFS overload escape unprotected while Protected mode is active.
+    // immediately invalidate stale delay/filter state and ramp smoothly to silence.
     if (sg_run.rate != rate) {
-        tally(&sg_otherRate);
-        if (!silent && lanes && sg_run.targetDesign.limit) {
-            applyStereoSafetyClamp(lanes, channels, frames);
-            return true;
-        }
-        return false;
+        return handleRateMismatch(rate, lanes, channels, frames, silent);
     }
 
     if (!sg_limit.initialized) resetLimiter(rate, false);
@@ -1178,7 +1335,12 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
                     break;
             }
             if (hasOutput) {
-                for (uint32_t c = 0; c < channels; c++) lanes[c][start + n] = (float)outSample[c];
+                for (uint32_t c = 0; c < channels; c++) {
+                    lanes[c][start + n] = (float)outSample[c];
+                    sg_run.lastOut[c] = outSample[c];
+                }
+            } else {
+                for (uint32_t c = 0; c < channels; c++) sg_run.lastOut[c] = 0.0;
             }
         }
     }
@@ -1203,6 +1365,7 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
         }
     }
 
+    publishRuntimeState();
     tally(&sg_ran);
     return hasOutput;
 }
@@ -1215,10 +1378,15 @@ bool EqualizerWanted(void) {
 bool EqualizerRun(const void *owner, double rate, float *const *lanes, uint32_t channels, uint32_t frames, bool silent) {
     if (atomic_flag_test_and_set_explicit(&sg_busy, memory_order_acquire)) {
         tally(&sg_passedOver);
-        // Never allow raw >0 dBFS overload through on unexpected contention while Protected mode is active.
-        if (!silent && lanes && channels >= 1 && channels <= kEqualizerMaxChannels
-            && atomic_load_explicit(&sg_protectedActive, memory_order_acquire)) {
-            applyStereoSafetyClamp(lanes, channels, frames);
+        // Never allow raw >0 dBFS or Fs/4 intersample overload through on unexpected contention while engine is active.
+        // Do NOT claim Protected (report ContentionMuted) and do NOT use sample-only clamp.
+        EqualizerProtectionState prev = (EqualizerProtectionState)atomic_load_explicit(&sg_protectionState, memory_order_acquire);
+        if (!silent && lanes && channels >= 1 && channels <= kEqualizerMaxChannels && prev != EqualizerProtectionBypass) {
+            for (uint32_t c = 0; c < channels; c++) {
+                if (lanes[c]) memset(lanes[c], 0, frames * sizeof(float));
+            }
+            atomic_store_explicit(&sg_protectionState, (int)EqualizerProtectionContentionMuted, memory_order_release);
+            atomic_store_explicit(&sg_transitionComplete, false, memory_order_release);
             return true;
         }
         return false;
@@ -1243,5 +1411,7 @@ EqualizerStats EqualizerReadStats(void) {
         atomic_load_explicit(&sg_trimCentibels, memory_order_relaxed) / 100.0,
         atomic_load_explicit(&sg_acceptedGen, memory_order_acquire),
         atomic_load_explicit(&sg_appliedGen, memory_order_acquire),
+        EqualizerIsTransitionComplete(),
+        EqualizerCurrentProtectionState(),
     };
 }

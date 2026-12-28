@@ -6,7 +6,8 @@
 #import <math.h>
 
 _Static_assert(EeveeEqualizerBandCount == kEqualizerBands && EeveeEqualizerMaxCorrection == kEqualizerMaxCorrection
-               && (int)EeveeEqualizerFilterHighShelf == (int)EqualizerHighShelf, "one size");
+               && (int)EeveeEqualizerFilterHighShelf == (int)EqualizerHighShelf
+               && (int)EeveeEqualizerProtectionContentionMuted == (int)EqualizerProtectionContentionMuted, "one size");
 
 static const double kReportAfter = 3.0;
 
@@ -39,6 +40,19 @@ static double totalPreampDB(double manualPreamp) {
     return isfinite(sum) ? fmax(kEqualizerPreampMin, fmin(kEqualizerPreampMax, sum)) : 0.0;
 }
 
+static NSString *protectionStateName(EqualizerProtectionState state) {
+    switch (state) {
+        case EqualizerProtectionBypass: return @"bypass";
+        case EqualizerProtectionTransitioningDry: return @"transitioning-dry";
+        case EqualizerProtectionTransitioningProtected: return @"transitioning-protected";
+        case EqualizerProtectionProtected: return @"protected";
+        case EqualizerProtectionUnprotected: return @"unprotected";
+        case EqualizerProtectionRouteMismatch: return @"route-mismatch-muted";
+        case EqualizerProtectionContentionMuted: return @"contention-muted";
+    }
+    return @"unknown";
+}
+
 static void report(void) {
     static EqualizerStats last;
     EqualizerStats now = EqualizerReadStats();
@@ -50,11 +64,12 @@ static void report(void) {
                       : sg_preventClipping ? [NSString stringWithFormat:@"true-peak limiter on, preamp %+.1f dB, peaks at +%.2f dB, trim %.2f dB",
                                               preamp, sg_peak, now.trim]
                                            : [NSString stringWithFormat:@"clip prevention off, preamp %+.1f dB, peaks at +%.2f dB", preamp, sg_peak];
-    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; gen %llu/%llu; since the last report %llu buffers run, "
+    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; state %@ (%@), gen %llu/%llu/%llu; since the last report %llu buffers run, "
           @"%llu limited, %llu for another rate, %llu refused, %llu passed over, %llu cleared after a fault",
           sg_on ? @"on" : @"off", rate, [bands componentsJoinedByString:@" "], sg_correctionCount,
           sg_correctionCount > 0 ? sg_correctionPreamp : 0.0, level,
-          (unsigned long long)now.appliedGeneration, (unsigned long long)sg_lastPublishedGen,
+          protectionStateName(now.protectionState), now.transitionComplete ? @"steady" : @"transitioning",
+          (unsigned long long)now.appliedGeneration, (unsigned long long)now.acceptedGeneration, (unsigned long long)sg_lastPublishedGen,
           now.run - last.run, now.limited - last.limited, now.otherRate - last.otherRate, now.refused - last.refused,
           now.passedOver - last.passedOver, now.cleared - last.cleared);
     last = now;
@@ -95,6 +110,14 @@ uint64_t EeveeEqualizerAcceptedGeneration(void) {
 
 uint64_t EeveeEqualizerAppliedGeneration(void) {
     return EqualizerAppliedGeneration();
+}
+
+BOOL EeveeEqualizerIsTransitionComplete(void) {
+    return EqualizerIsTransitionComplete();
+}
+
+EeveeEqualizerProtectionState EeveeEqualizerCurrentProtectionState(void) {
+    return (EeveeEqualizerProtectionState)EqualizerCurrentProtectionState();
 }
 
 void EeveeEqualizerNotifyDiscontinuity(void) {

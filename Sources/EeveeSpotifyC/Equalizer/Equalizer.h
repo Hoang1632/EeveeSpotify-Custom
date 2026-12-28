@@ -33,9 +33,10 @@ typedef struct {
 // Immutable value published across the triple buffer from control thread to render thread.
 // Two explicit contracts:
 // - Contract A (True Bypass): flat == true -> 0 added latency, bit-exact pass-through in steady state.
-// - Contract B (Latency-Aligned Engine): active EQ/preamp/correction -> fixed latency D = detector align (20) + lookahead (4 ms).
-//   Protected mode (`limit == true`, default for non-flat designs) runs the final Hybrid 4x24 IRLS + Modulated Near-Nyquist
-//   True-Peak Limiter (-1.25 dBTP internal ceiling). Unprotected mode requires explicitly setting `design->limit = false`.
+// - Contract B (Latency-Aligned Engine): active EQ/preamp/correction -> fixed latency D = detector align (32) + lookahead (4 ms).
+//   Protected mode (`limit == true`, default for non-flat designs) runs the final Hybrid 4x48 Weighted IRLS +
+//   Modulated Near-Nyquist Analytic/Cliff True-Peak Limiter (-1.25 dBTP internal ceiling).
+//   Unprotected mode requires explicitly setting `design->limit = false`.
 typedef struct {
     EqualizerBiquad sections[kEqualizerSections];  // the bands, then the correction's filters, then pass-throughs
     int count;                  // sections in use
@@ -47,6 +48,18 @@ typedef struct {
     uint64_t generation;        // monotonic design generation assigned by EqualizerPublish
     uint64_t resetGeneration;   // monotonic discontinuity generation (seek/skip/route reset; never fade old audio)
 } EqualizerDesign;
+
+// Truthful real-time protection status of the render engine's most recent buffer.
+// Never reports Protected during dry fade-out, rate-mismatch mute, or render-thread contention.
+typedef enum {
+    EqualizerProtectionBypass = 0,               // Contract A: bit-exact True Bypass (0 latency)
+    EqualizerProtectionTransitioningDry,         // V-fade on 0-latency dry leg (NOT True-Peak protected)
+    EqualizerProtectionTransitioningProtected,   // Priming / fading on Contract B Protected leg (TP limiter active)
+    EqualizerProtectionProtected,                // Steady Contract B with final Hybrid True-Peak Limiter active
+    EqualizerProtectionUnprotected,              // Contract B with explicit opt-out (limit == false)
+    EqualizerProtectionRouteMismatch,            // Transient sample-rate mismatch: pipeline invalidated, ramped mute to 0
+    EqualizerProtectionContentionMuted,          // Unexpected render-thread contention: buffer muted to 0
+} EqualizerProtectionState;
 
 /* === Config side (control/main thread) === */
 
@@ -62,10 +75,16 @@ double EqualizerResponse(const EqualizerDesign *design, int first, int count, do
 uint64_t EqualizerPublish(const EqualizerDesign *design);
 // bumps discontinuity generation so the render thread drops stale audio instead of crossfading across a seek/skip.
 void EqualizerNotifyDiscontinuity(void);
-// latest design generation accepted by the render thread (may still be transitioning).
+// latest design generation accepted into targetDesign by the render thread (may still be transitioning or rate-mismatched).
 uint64_t EqualizerAcceptedGeneration(void);
-// latest design generation fully active/applied by the render thread (monotonic, never rolls back).
+// latest design generation FULLY reached in steady state by the render thread (monotonic, never rolls back;
+// does NOT advance while still fading out dry or priming silence).
 uint64_t EqualizerAppliedGeneration(void);
+// true iff no fresh design awaits, no V-fade / reset / crossfade / route-mismatch invalidation is active,
+// and AppliedGeneration == AcceptedGeneration.
+bool EqualizerIsTransitionComplete(void);
+// truthful protection state of the render engine's most recent buffer.
+EqualizerProtectionState EqualizerCurrentProtectionState(void);
 // total latency in samples of Contract B at `rate` (detector alignment + look-ahead), 0 if rate <= 0.
 uint32_t EqualizerActiveLatencyFrames(double rate);
 
@@ -74,7 +93,9 @@ uint32_t EqualizerActiveLatencyFrames(double rate);
 // atomic check whether EqualizerRun needs to run (either a fresh design awaits or engine is not idle).
 bool EqualizerWanted(void);
 // `lanes` through the published design, if it was made for `rate`. `owner` is the stream: another one resets
-// cleanly on targetDesign. `silent` is a buffer of silence (lanes may be NULL; timeline still advances cleanly).
+// cleanly on targetDesign. On rate mismatch while active, immediately invalidates the stale pipeline (so returning
+// to the previous rate re-primes cleanly instead of replaying old delay) and ramps smoothly to silence.
+// `silent` is a buffer of silence (lanes may be NULL; timeline still advances cleanly).
 // returns whether `lanes` were modified. never allocates, locks or waits.
 bool EqualizerRun(const void *owner, double rate, float *const *lanes, uint32_t channels, uint32_t frames, bool silent);
 // a buffer it wanted but the in-place path couldn't read: its format, its size, or its channels.
@@ -87,6 +108,8 @@ typedef struct {
     double trim;
     uint64_t acceptedGeneration;
     uint64_t appliedGeneration;
+    bool transitionComplete;
+    EqualizerProtectionState protectionState;
 } EqualizerStats;
 
 EqualizerStats EqualizerReadStats(void);

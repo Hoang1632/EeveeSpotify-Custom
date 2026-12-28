@@ -281,8 +281,10 @@ static atomic_bool sg_wanted = false;
 static atomic_bool sg_transitionComplete = true;
 static atomic_int sg_protectionState = EqualizerProtectionBypass;
 static atomic_bool sg_abRefActive = false;
-static atomic_bool sg_matchLocked = false;
+static atomic_int sg_matchState = EqualizerLoudnessMatchOff;
 static _Atomic int32_t sg_matchCentibels = 0;
+static _Atomic int32_t sg_matchProgressMs = 0;
+static _Atomic int32_t sg_matchResidualCentibels = 0;
 
 static void advanceAtomicMax(atomic_uint_fast64_t *target, uint64_t value) {
     uint64_t cur = atomic_load_explicit(target, memory_order_relaxed);
@@ -329,7 +331,19 @@ bool EqualizerIsABReferenceActive(void) {
 }
 
 bool EqualizerIsLoudnessMatchLocked(void) {
-    return atomic_load_explicit(&sg_matchLocked, memory_order_acquire);
+    return atomic_load_explicit(&sg_matchState, memory_order_acquire) == (int)EqualizerLoudnessMatchLocked;
+}
+
+EqualizerLoudnessMatchState EqualizerCurrentLoudnessMatchState(void) {
+    return (EqualizerLoudnessMatchState)atomic_load_explicit(&sg_matchState, memory_order_acquire);
+}
+
+double EqualizerLoudnessMatchProgressSeconds(void) {
+    return atomic_load_explicit(&sg_matchProgressMs, memory_order_relaxed) / 1000.0;
+}
+
+double EqualizerLoudnessMatchResidualDB(void) {
+    return atomic_load_explicit(&sg_matchResidualCentibels, memory_order_relaxed) / 100.0;
 }
 
 double EqualizerLoudnessMatchGainDB(void) {
@@ -398,16 +412,18 @@ static const double kVFadeHalfSeconds = 0.005;
 static const double kMismatchMuteSeconds = 0.004;
 static const double kABXfadeSeconds = 0.015;
 static const double kMatchRampSeconds = 0.035;
+static const double kMatchSettleSeconds = 0.150;
 static const double kMatchBlockSeconds = 0.100;
 static const double kMatchGateLUFS = -70.0;
 static const double kMatchMinDB = -15.0;
 static const double kMatchMaxDB = 3.0;
+static const double kMatchResidualTolDB = 0.50;
 static const double kSilenceDrainSeconds = 0.150;
 static const double kTailFloorAmp = 1e-6;        // -120 dBFS tail decay threshold
 enum {
     kStep = 32,
-    kMatchMaxBlocks = 30,                        // 30 * 100 ms = 3.0 s ITU-R BS.1770-4 short-term window
-    kMatchQuickLockBlocks = 5,                   // >= 0.5 s valid signal allows immediate lock on A/B press
+    kMatchMaxBlocks = 30,                        // 30 * 100 ms = full 3.0 s ITU-R BS.1770-4 short-term window
+    kDryAlignCap = 2048,                         // power-of-2 > kTPAlignTap (32) + kLimiterMax (1024)
 };
 
 static const double kLookahead = 0.004;
@@ -524,8 +540,9 @@ static struct {
 } sg_limit;
 
 // Gate 2: Latency-Aligned Protected A/B & Optional K-Weighted ITU-R BS.1770-4 3.0s Locked Loudness Matcher.
-// Runs strictly BEFORE the final Hybrid True-Peak Limiter so A/B transitions and matched gain are 100% TP-protected
-// and measurement is decoupled from limiter gain reduction. Default OFF (loudnessMatch = false, abReference = false).
+// Runs strictly BEFORE the final Hybrid True-Peak Limiter so A/B transitions and matched gain are 100% TP-protected.
+// Coordinates smooth dB handoff with sg_limit.trim (zero double-counting), requires the full 3.0 s calibration window,
+// freezes static gain (zero AGC pumping), and verifies actual post-limiter latency-aligned residual honestly.
 static struct {
     bool abTargetRef;
     double abMix;                                   // 1.0 = Path B (EQ), 0.0 = Path A (Dry Reference)
@@ -545,14 +562,30 @@ static struct {
     double ringEq[kMatchMaxBlocks];
     uint32_t ringIdx, validBlocks;
 
+    // Latency-aligned dry delay ring (exact lag D) + read-only post-limiter residual verification monitor (NEVER adjusts gain).
+    double dryRing[kEqualizerMaxChannels][kDryAlignCap];
+    uint32_t dryPos;
+    double kwMonRef1[kEqualizerMaxChannels][2];
+    double kwMonRef2[kEqualizerMaxChannels][2];
+    double kwMonOut1[kEqualizerMaxChannels][2];
+    double kwMonOut2[kEqualizerMaxChannels][2];
+    uint32_t settleRemaining;
+    uint32_t monPos;
+    double monRefSq, monOutSq;
+    bool residualKnown;
+    double residualDB;
+
     bool enabled;
-    bool locked;
+    bool calibrated;                                // full 3.0 s completed; static gain frozen
+    bool clamped;                                   // raw delta exceeded [-15, +3] dB clamp
     double targetDB;
-    double gainLin;
+    double gainDB;
     bool rampActive;
     uint32_t rampPos, rampLen;
-    double rampFrom, rampTo;
-} sg_ab = { .abMix = 1.0, .gainLin = 1.0 };
+    double rampFromDB, rampToDB;
+    bool trimHandoffActive;
+    double trimHandoffFromDB, trimHandoffToDB;
+} sg_ab = { .abMix = 1.0 };
 
 static void designKWeighting(double rate) {
     sg_ab.rate = rate;
@@ -598,6 +631,10 @@ static void clearKWeightStates(void) {
     memset(sg_ab.kwRef2, 0, sizeof sg_ab.kwRef2);
     memset(sg_ab.kwEq1, 0, sizeof sg_ab.kwEq1);
     memset(sg_ab.kwEq2, 0, sizeof sg_ab.kwEq2);
+    memset(sg_ab.kwMonRef1, 0, sizeof sg_ab.kwMonRef1);
+    memset(sg_ab.kwMonRef2, 0, sizeof sg_ab.kwMonRef2);
+    memset(sg_ab.kwMonOut1, 0, sizeof sg_ab.kwMonOut1);
+    memset(sg_ab.kwMonOut2, 0, sizeof sg_ab.kwMonOut2);
 }
 
 static void clearMatchAccumulators(void) {
@@ -609,7 +646,15 @@ static void clearMatchAccumulators(void) {
     memset(sg_ab.ringEq, 0, sizeof sg_ab.ringEq);
     sg_ab.ringIdx = 0;
     sg_ab.validBlocks = 0;
-    sg_ab.locked = false;
+    sg_ab.settleRemaining = 0;
+    sg_ab.monPos = 0;
+    sg_ab.monRefSq = 0.0;
+    sg_ab.monOutSq = 0.0;
+    sg_ab.residualKnown = false;
+    sg_ab.residualDB = 0.0;
+    sg_ab.calibrated = false;
+    sg_ab.clamped = false;
+    sg_ab.trimHandoffActive = false;
 }
 
 static void startABXfade(bool toReference, double rate) {
@@ -625,27 +670,53 @@ static void startABXfade(bool toReference, double rate) {
 
 static void startMatchGainRamp(double targetDB, double rate) {
     double clamped = isfinite(targetDB) ? fmax(kMatchMinDB, fmin(kMatchMaxDB, targetDB)) : 0.0;
-    double targetLin = pow(10.0, clamped / 20.0);
     sg_ab.targetDB = clamped;
-    if (!sg_ab.rampActive && fabs(sg_ab.gainLin - targetLin) <= 1e-12) return;
-    sg_ab.rampFrom = sg_ab.gainLin;
-    sg_ab.rampTo = targetLin;
+    sg_ab.trimHandoffActive = false;
+    if (!sg_ab.rampActive && fabs(sg_ab.gainDB - clamped) <= 1e-9) {
+        sg_ab.gainDB = clamped;
+        return;
+    }
+    sg_ab.rampFromDB = sg_ab.gainDB;
+    sg_ab.rampToDB = clamped;
     sg_ab.rampPos = 0;
     sg_ab.rampLen = (uint32_t)fmax(1.0, round(kMatchRampSeconds * rate));
     sg_ab.rampActive = true;
 }
 
 static void lockLoudnessMatchFromRing(double rate) {
-    if (sg_ab.validBlocks == 0) return;
+    if (sg_ab.validBlocks < (uint32_t)kMatchMaxBlocks) return;
     double sumRef = 0.0, sumEq = 0.0;
-    uint32_t count = sg_ab.validBlocks < (uint32_t)kMatchMaxBlocks ? sg_ab.validBlocks : (uint32_t)kMatchMaxBlocks;
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < (uint32_t)kMatchMaxBlocks; i++) {
         sumRef += sg_ab.ringRef[i];
         sumEq += sg_ab.ringEq[i];
     }
-    double deltaDB = 10.0 * log10(fmax(sumRef, 1e-30) / fmax(sumEq, 1e-30));
-    sg_ab.locked = true;
-    startMatchGainRamp(deltaDB, rate);
+    double rawDeltaDB = 10.0 * log10(fmax(sumRef, 1e-30) / fmax(sumEq, 1e-30));
+    double clampedDB = isfinite(rawDeltaDB) ? fmax(kMatchMinDB, fmin(kMatchMaxDB, rawDeltaDB)) : 0.0;
+    sg_ab.clamped = fabs(rawDeltaDB - clampedDB) > 0.05;
+    sg_ab.calibrated = true;
+    sg_ab.residualKnown = false;
+    // Initial honest residual estimate when clamped (refined after post-limiter settling on Path B).
+    sg_ab.residualDB = sg_ab.clamped ? (clampedDB - rawDeltaDB) : 0.0;
+    sg_ab.settleRemaining = (uint32_t)fmax(1.0, round(kMatchSettleSeconds * rate));
+    sg_ab.monPos = 0;
+    sg_ab.monRefSq = 0.0;
+    sg_ab.monOutSq = 0.0;
+    memset(sg_ab.kwMonRef1, 0, sizeof sg_ab.kwMonRef1);
+    memset(sg_ab.kwMonRef2, 0, sizeof sg_ab.kwMonRef2);
+    memset(sg_ab.kwMonOut1, 0, sizeof sg_ab.kwMonOut1);
+    memset(sg_ab.kwMonOut2, 0, sizeof sg_ab.kwMonOut2);
+
+    startMatchGainRamp(clampedDB, rate);
+    // Coordinated dB handoff with sg_limit.trim: pre-lock safety trim absorbed attenuation while matchGain was 0 dB.
+    // Handing off up to (-clampedDB) from sg_limit.trim over the exact same 35 ms Hann ramp in dB prevents
+    // double-attenuation (e.g. -12 dB match + -10 dB trim = -22 dB) while keeping total dB strictly monotonic!
+    if (sg_ab.rampActive && sg_limit.trim < 0.0 && clampedDB < 0.0) {
+        double newTrim = fmin(0.0, sg_limit.trim - clampedDB);
+        sg_ab.trimHandoffFromDB = sg_limit.trim;
+        sg_ab.trimHandoffToDB = newTrim;
+        sg_ab.trimHandoffActive = true;
+        sg_limit.busy = 0.0;
+    }
 }
 
 static void invalidateLoudnessMatch(bool keepEnabled, double rate) {
@@ -658,12 +729,16 @@ static void invalidateLoudnessMatch(bool keepEnabled, double rate) {
 static void resetABAndMatch(double rate, bool abReference, bool loudnessMatch, bool flat) {
     if (rate > 0) designKWeighting(rate);
     clearMatchAccumulators();
+    memset(sg_ab.dryRing, 0, sizeof sg_ab.dryRing);
+    sg_ab.dryPos = 0;
     sg_ab.enabled = loudnessMatch && !flat;
     sg_ab.targetDB = 0.0;
-    sg_ab.gainLin = 1.0;
+    sg_ab.gainDB = 0.0;
     sg_ab.rampActive = false;
     sg_ab.rampPos = sg_ab.rampLen = 0;
-    sg_ab.rampFrom = sg_ab.rampTo = 1.0;
+    sg_ab.rampFromDB = sg_ab.rampToDB = 0.0;
+    sg_ab.trimHandoffActive = false;
+    sg_ab.trimHandoffFromDB = sg_ab.trimHandoffToDB = 0.0;
     sg_ab.abTargetRef = abReference && !flat;
     sg_ab.abMix = sg_ab.abTargetRef ? 0.0 : 1.0;
     sg_ab.abXfadeActive = false;
@@ -790,8 +865,28 @@ static void publishRuntimeState(void) {
     atomic_store_explicit(&sg_transitionComplete, complete, memory_order_release);
     bool activeB = sg_run.ready && sg_run.mode != kModeIdle && !sg_run.pipelineInvalidated;
     atomic_store_explicit(&sg_abRefActive, activeB && sg_ab.abTargetRef, memory_order_release);
-    atomic_store_explicit(&sg_matchLocked, activeB && sg_ab.enabled && sg_ab.locked, memory_order_release);
-    double matchDB = activeB ? (20.0 * log10(fmax(sg_ab.gainLin, 1e-12))) : 0.0;
+    EqualizerLoudnessMatchState mState = EqualizerLoudnessMatchOff;
+    int32_t progMs = 0;
+    double resDB = 0.0;
+    if (activeB && sg_ab.enabled) {
+        progMs = (int32_t)(sg_ab.validBlocks * 100u);
+        if (!sg_ab.calibrated) {
+            mState = EqualizerLoudnessMatchMeasuring;
+        } else if (sg_ab.clamped || sg_limit.trim <= -0.15) {
+            mState = EqualizerLoudnessMatchLimited;
+            resDB = sg_ab.residualDB;
+        } else if (!sg_ab.residualKnown || sg_ab.rampActive) {
+            // Still settling/verifying post-limiter output on Path B before claiming verified Locked.
+            mState = EqualizerLoudnessMatchMeasuring;
+        } else {
+            resDB = sg_ab.residualDB;
+            mState = (fabs(resDB) > kMatchResidualTolDB) ? EqualizerLoudnessMatchLimited : EqualizerLoudnessMatchLocked;
+        }
+    }
+    atomic_store_explicit(&sg_matchState, (int)mState, memory_order_release);
+    atomic_store_explicit(&sg_matchProgressMs, progMs, memory_order_relaxed);
+    atomic_store_explicit(&sg_matchResidualCentibels, (int32_t)lround(resDB * 100.0), memory_order_relaxed);
+    double matchDB = activeB ? sg_ab.gainDB : 0.0;
     atomic_store_explicit(&sg_matchCentibels, (int32_t)lround(matchDB * 100.0), memory_order_relaxed);
 }
 
@@ -1039,9 +1134,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
             invalidateLoudnessMatch(design->loudnessMatch, design->rate);
         }
         if (design->abReference != sg_ab.abTargetRef) {
-            if (design->abReference && sg_ab.enabled && !sg_ab.locked && sg_ab.validBlocks >= (uint32_t)kMatchQuickLockBlocks) {
-                lockLoudnessMatchFromRing(design->rate);
-            }
+            // Require full 3.0 s calibration window before locking (no premature quick-lock).
             startABXfade(design->abReference, design->rate);
         }
         publishRuntimeState();
@@ -1151,26 +1244,26 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
     if (sg_ab.targetDB > 0.0) peakFloor += sg_ab.targetDB;
 
     double seconds = (double)count / rate;
-    double trimFrom = pow(10.0, sg_limit.trim / 20.0);
+    double trimFromDB = sg_limit.trim;
     bool pureRefA = sg_ab.abTargetRef && !sg_ab.abXfadeActive;
     if (wantLimit) {
-        if (!pureRefA) {
+        if (!pureRefA && !sg_ab.trimHandoffActive) {
             if (sg_limit.busy > kBusy) sg_limit.trim -= kTrimDown * seconds;
             else if (sg_limit.busy < kIdle) sg_limit.trim += kTrimUp * seconds;
             sg_limit.trim = fmax(-peakFloor, fmin(0.0, sg_limit.trim));
         }
-    } else {
+    } else if (!sg_ab.trimHandoffActive) {
         sg_limit.trim = fmin(0.0, sg_limit.trim + kTrimDown * 2.0 * seconds);
         sg_limit.busy *= exp(-seconds / 0.1);
     }
-    double trimTo = pow(10.0, sg_limit.trim / 20.0);
+    double trimToDB = sg_limit.trim;
 
     // 1.5. Gate 2: Pre-Limiter K-Weighted BS.1770-4 3.0s Locked Loudness Matcher + Latency-Aligned A/B Mix
     // Runs strictly BEFORE the final Hybrid True-Peak Limiter so A/B crossfade and matched gain are 100% TP-protected.
     // Auto-trim applies ONLY to Path B (EQ) so Reference (A) always plays at true 0.00 dB dry reference level.
     // When `loudnessMatch == false && abReference == false` (default), mixOut[c][n] == eqOut[c][n] * trim bit-identically.
     double mixOut[kEqualizerMaxChannels][kStep];
-    bool measureNow = sg_ab.enabled && !sg_ab.locked && !sg_run.xfadeActive && sg_run.mode == kModeActive;
+    bool measureNow = sg_ab.enabled && !sg_ab.calibrated && !sg_run.xfadeActive && sg_run.mode == kModeActive;
     for (uint32_t n = 0; n < count; n++) {
         if (measureNow) {
             for (uint32_t c = 0; c < channels; c++) {
@@ -1202,14 +1295,30 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
             }
         }
 
+        double sampleTrimDB;
         if (sg_ab.rampActive) {
             sg_ab.rampPos++;
             double w = 0.5 * (1.0 - cos(M_PI * (double)sg_ab.rampPos / (double)sg_ab.rampLen));
-            sg_ab.gainLin = sg_ab.rampFrom + (sg_ab.rampTo - sg_ab.rampFrom) * w;
+            sg_ab.gainDB = sg_ab.rampFromDB + (sg_ab.rampToDB - sg_ab.rampFromDB) * w;
+            if (sg_ab.trimHandoffActive) {
+                sampleTrimDB = sg_ab.trimHandoffFromDB + (sg_ab.trimHandoffToDB - sg_ab.trimHandoffFromDB) * w;
+                sg_limit.trim = sampleTrimDB;
+                trimFromDB = trimToDB = sampleTrimDB;
+            } else {
+                sampleTrimDB = trimFromDB + (trimToDB - trimFromDB) * (double)(n + 1) / (double)count;
+            }
             if (sg_ab.rampPos >= sg_ab.rampLen) {
-                sg_ab.gainLin = sg_ab.rampTo;
+                sg_ab.gainDB = sg_ab.rampToDB;
+                if (sg_ab.trimHandoffActive) {
+                    sg_limit.trim = sg_ab.trimHandoffToDB;
+                    trimFromDB = trimToDB = sg_limit.trim;
+                    sg_limit.busy = 0.0;
+                    sg_ab.trimHandoffActive = false;
+                }
                 sg_ab.rampActive = false;
             }
+        } else {
+            sampleTrimDB = trimFromDB + (trimToDB - trimFromDB) * (double)(n + 1) / (double)count;
         }
 
         if (sg_ab.abXfadeActive) {
@@ -1222,15 +1331,16 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
             }
         }
 
-        double trim = trimFrom + (trimTo - trimFrom) * (double)(n + 1) / (double)count;
         double wB = sg_ab.abMix;
         double wA = 1.0 - wB;
-        double gM = sg_ab.gainLin;
-        if (wA == 0.0 && gM == 1.0) {
-            for (uint32_t c = 0; c < channels; c++) mixOut[c][n] = eqOut[c][n] * trim;
+        if (wA == 0.0 && sg_ab.gainDB == 0.0) {
+            double trimLin = pow(10.0, sampleTrimDB / 20.0);
+            for (uint32_t c = 0; c < channels; c++) mixOut[c][n] = eqOut[c][n] * trimLin;
         } else {
+            // Apply combined (gainDB + sampleTrimDB) in dB so coordinated handoff is algebraically monotonic!
+            double bGainLin = pow(10.0, (sg_ab.gainDB + sampleTrimDB) / 20.0);
             for (uint32_t c = 0; c < channels; c++) {
-                mixOut[c][n] = inDry[c][n] * wA + (eqOut[c][n] * gM * trim) * wB;
+                mixOut[c][n] = inDry[c][n] * wA + (eqOut[c][n] * bGainLin) * wB;
             }
         }
     }
@@ -1396,8 +1506,55 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
         }
     }
 
+    // 2.5. Read-only Post-Limiter Latency-Aligned Residual Verification Monitor (NEVER modifies gainLin / zero AGC!)
+    uint32_t alignLag = EqualizerActiveLatencyFrames(rate);
+    if (sg_ab.enabled && alignLag > 0 && alignLag < (uint32_t)kDryAlignCap) {
+        bool monitorNow = sg_ab.calibrated && !sg_ab.rampActive && !sg_ab.abXfadeActive
+                          && !sg_ab.abTargetRef && !sg_run.xfadeActive && sg_run.mode == kModeActive;
+        for (uint32_t n = 0; n < count; n++) {
+            uint32_t dPos = sg_ab.dryPos;
+            uint32_t rPos = (dPos + (uint32_t)kDryAlignCap - alignLag) & ((uint32_t)kDryAlignCap - 1u);
+            double refSq = 0.0, outSq = 0.0;
+            for (uint32_t c = 0; c < channels; c++) {
+                sg_ab.dryRing[c][dPos] = inDry[c][n];
+                double dryDel = sg_ab.dryRing[c][rPos];
+                if (monitorNow) {
+                    double kr = stepBiquad(stepBiquad(dryDel, &sg_ab.kw1, sg_ab.kwMonRef1[c]), &sg_ab.kw2, sg_ab.kwMonRef2[c]);
+                    double ko = stepBiquad(stepBiquad(outProtected[c][n], &sg_ab.kw1, sg_ab.kwMonOut1[c]), &sg_ab.kw2, sg_ab.kwMonOut2[c]);
+                    refSq += kr * kr;
+                    outSq += ko * ko;
+                }
+            }
+            sg_ab.dryPos = (dPos + 1u) & ((uint32_t)kDryAlignCap - 1u);
+            if (!monitorNow) continue;
+            if (sg_ab.settleRemaining > 0) {
+                sg_ab.settleRemaining--;
+            } else {
+                sg_ab.monRefSq += refSq;
+                sg_ab.monOutSq += outSq;
+                sg_ab.monPos++;
+                if (sg_ab.monPos >= sg_ab.blockLen) {
+                    double invN = 1.0 / (double)sg_ab.blockLen;
+                    double msRef = sg_ab.monRefSq * invN;
+                    double msOut = sg_ab.monOutSq * invN;
+                    sg_ab.monPos = 0;
+                    sg_ab.monRefSq = 0.0;
+                    sg_ab.monOutSq = 0.0;
+                    double lufsRef = -0.691 + 10.0 * log10(fmax(msRef, 1e-30));
+                    double lufsOut = -0.691 + 10.0 * log10(fmax(msOut, 1e-30));
+                    if (lufsRef >= kMatchGateLUFS && lufsOut >= kMatchGateLUFS) {
+                        sg_ab.residualDB = 10.0 * log10(fmax(msOut, 1e-30) / fmax(msRef, 1e-30));
+                        sg_ab.residualKnown = true;
+                    }
+                }
+            }
+        }
+    }
+
     if (limiting) {
-        sg_limit.busy += (reduction / (double)count - sg_limit.busy) * (1.0 - exp(-seconds / kBusyAverage));
+        if (!sg_ab.trimHandoffActive) {
+            sg_limit.busy += (reduction / (double)count - sg_limit.busy) * (1.0 - exp(-seconds / kBusyAverage));
+        }
         if (lowest < 0.98855309465693886) tally(&sg_limited);  // -0.1 dB
     }
     atomic_store_explicit(&sg_trimCentibels, (int32_t)lround(sg_limit.trim * 100.0), memory_order_relaxed);
@@ -1705,6 +1862,9 @@ EqualizerStats EqualizerReadStats(void) {
         EqualizerCurrentProtectionState(),
         EqualizerLoudnessMatchGainDB(),
         EqualizerIsLoudnessMatchLocked(),
+        EqualizerCurrentLoudnessMatchState(),
+        EqualizerLoudnessMatchProgressSeconds(),
+        EqualizerLoudnessMatchResidualDB(),
         EqualizerIsABReferenceActive(),
     };
 }

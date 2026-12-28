@@ -24,6 +24,14 @@ typedef NS_ENUM(NSInteger, EeveeEqualizerProtectionState) {
     EeveeEqualizerProtectionContentionMuted,
 };
 
+// Truthful status of the optional 3.0s ITU-R BS.1770-4 K-weighted loudness matcher.
+typedef NS_ENUM(NSInteger, EeveeEqualizerLoudnessMatchState) {
+    EeveeEqualizerLoudnessMatchStateOff = 0,
+    EeveeEqualizerLoudnessMatchStateMeasuring,
+    EeveeEqualizerLoudnessMatchStateLocked,
+    EeveeEqualizerLoudnessMatchStateLimited,
+};
+
 // where the equalizer's log lines go, set once at launch; any thread but the render thread calls it.
 void EeveeEqualizerSetLog(void (^log)(NSString *message));
 
@@ -48,8 +56,17 @@ EeveeEqualizerProtectionState EeveeEqualizerCurrentProtectionState(void);
 // YES iff latency-aligned A/B is auditioning Original Reference A inside Contract B.
 BOOL EeveeEqualizerIsABReferenceActive(void);
 
-// YES iff the optional 3.0s K-weighted loudness matcher has locked its static gain.
+// YES iff the optional 3.0s K-weighted loudness matcher has achieved a verified linear match (state == Locked).
 BOOL EeveeEqualizerIsLoudnessMatchLocked(void);
+
+// Truthful 4-state loudness match status (Off / Measuring / Locked / Limited).
+EeveeEqualizerLoudnessMatchState EeveeEqualizerCurrentLoudnessMatchState(void);
+
+// Valid gated calibration progress in seconds (0.0 .. 3.0 s).
+double EeveeEqualizerLoudnessMatchProgressSeconds(void);
+
+// Measured post-limiter latency-aligned residual (LUFS_B - LUFS_A_dry) in dB after settling.
+double EeveeEqualizerLoudnessMatchResidualDB(void);
 
 // Currently applied K-weighted loudness match gain in dB (0.0 when off).
 double EeveeEqualizerLoudnessMatchGainDB(void);

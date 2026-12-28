@@ -158,6 +158,18 @@ enum Equalizer {
         EeveeEqualizerIsLoudnessMatchLocked()
     }
 
+    static var loudnessMatchState: EeveeEqualizerLoudnessMatchState {
+        EeveeEqualizerCurrentLoudnessMatchState()
+    }
+
+    static var loudnessMatchProgressSeconds: Double {
+        EeveeEqualizerLoudnessMatchProgressSeconds()
+    }
+
+    static var loudnessMatchResidualDB: Double {
+        EeveeEqualizerLoudnessMatchResidualDB()
+    }
+
     static var loudnessMatchGainDB: Double {
         EeveeEqualizerLoudnessMatchGainDB()
     }

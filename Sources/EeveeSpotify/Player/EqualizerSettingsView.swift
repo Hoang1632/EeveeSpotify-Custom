@@ -10,8 +10,10 @@ struct EqualizerSettingsView: View {
     @State private var output = Equalizer.output
     @State private var confirmingClipping = false
     @State private var auditionReference = false
-    @State private var matchLocked = false
+    @State private var matchState: EeveeEqualizerLoudnessMatchState = .off
+    @State private var matchProgressSeconds = 0.0
     @State private var matchGainDB = 0.0
+    @State private var matchResidualDB = 0.0
     private let matchPollTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     private let feedback = UISelectionFeedbackGenerator()
 
@@ -69,8 +71,10 @@ struct EqualizerSettingsView: View {
     }
 
     private func refreshMatchStatus() {
-        matchLocked = Equalizer.isLoudnessMatchLocked
+        matchState = Equalizer.loudnessMatchState
+        matchProgressSeconds = Equalizer.loudnessMatchProgressSeconds
         matchGainDB = Equalizer.loudnessMatchGainDB
+        matchResidualDB = Equalizer.loudnessMatchResidualDB
     }
 
     var body: some View {
@@ -103,12 +107,12 @@ struct EqualizerSettingsView: View {
                 SettingsToggle(title: "equalizer_loudness_match".localized, icon: "gauge", color: Color(hex: "#30B0C7"), isOn: $options.loudnessMatch)
                 if options.enabled && options.loudnessMatch && !isFlatBypass {
                     HStack {
-                        Text(matchLocked ? "equalizer_loudness_match_locked".localized : "equalizer_loudness_match_measuring".localized)
+                        Text(matchStatusTitle)
                             .font(.footnote)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(matchState == .limited ? .orange : .secondary)
                         Spacer()
-                        if matchLocked {
-                            Text("equalizer_db".localizeWithFormat(Equalizer.gainText(ValuePrompt.hundredths(matchGainDB))))
+                        if matchState == .locked || matchState == .limited {
+                            Text(matchStatusValue)
                                 .font(.footnote.monospacedDigit().weight(.semibold))
                                 .foregroundColor(.primary)
                         }
@@ -249,6 +253,28 @@ struct EqualizerSettingsView: View {
         if !SpeedPitch.pitchAvailable {
             Text("equalizer_unavailable".localized)
         }
+    }
+
+    private var matchStatusTitle: String {
+        switch matchState {
+        case .locked:
+            return "equalizer_loudness_match_locked".localized
+        case .limited:
+            return "equalizer_loudness_match_limited".localized
+        case .measuring, .off:
+            return "equalizer_loudness_match_measuring_progress".localizeWithFormat(String(format: "%.1f", matchProgressSeconds))
+        @unknown default:
+            return "equalizer_loudness_match_measuring".localized
+        }
+    }
+
+    private var matchStatusValue: String {
+        let gainStr = "equalizer_db".localizeWithFormat(Equalizer.gainText(ValuePrompt.hundredths(matchGainDB)))
+        if matchState == .limited && abs(matchResidualDB) >= 0.1 {
+            let resStr = Equalizer.gainText(ValuePrompt.hundredths(matchResidualDB))
+            return "equalizer_loudness_match_residual".localizeWithFormat(gainStr, resStr)
+        }
+        return gainStr
     }
 
     @ViewBuilder private var abFooter: some View {

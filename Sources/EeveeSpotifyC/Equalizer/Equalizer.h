@@ -64,6 +64,15 @@ typedef enum {
     EqualizerProtectionContentionMuted,          // Unexpected render-thread contention: buffer muted to 0
 } EqualizerProtectionState;
 
+// Truthful status of the optional 3.0s ITU-R BS.1770-4 K-weighted loudness matcher.
+// Never claims Locked prematurely (< 3.0 s) or when clamp / limiter / trim prevents accurate parity.
+typedef enum {
+    EqualizerLoudnessMatchOff = 0,         // Disabled or in Contract A True Bypass
+    EqualizerLoudnessMatchMeasuring = 1,   // Collecting full 3.0 s (-70 LUFS gated) calibration window
+    EqualizerLoudnessMatchLocked = 2,      // Full 3.0 s calibrated, settled, and matched within tolerance
+    EqualizerLoudnessMatchLimited = 3,     // Static gain frozen (no AGC), but clamp/limiter/trim leaves residual delta
+} EqualizerLoudnessMatchState;
+
 /* === Config side (control/main thread) === */
 
 // Legacy wrapper (preampDB = 0). Defaults `design->limit = !design->flat`.
@@ -90,8 +99,14 @@ bool EqualizerIsTransitionComplete(void);
 EqualizerProtectionState EqualizerCurrentProtectionState(void);
 // true iff engine is in Contract B and actively auditioning dry Reference A (latency-aligned, TP-protected).
 bool EqualizerIsABReferenceActive(void);
-// true iff the 3.0s K-weighted BS.1770-4 loudness matcher has locked a static match gain for the current EQ curve.
+// true iff the 3.0s K-weighted BS.1770-4 loudness matcher has achieved a verified linear match (state == Locked).
 bool EqualizerIsLoudnessMatchLocked(void);
+// truthful 4-state loudness match status (Off / Measuring / Locked / Limited).
+EqualizerLoudnessMatchState EqualizerCurrentLoudnessMatchState(void);
+// valid gated calibration progress in seconds (0.0 .. 3.0 s).
+double EqualizerLoudnessMatchProgressSeconds(void);
+// measured post-limiter latency-aligned loudness residual (LUFS_B - LUFS_A_dry) in dB after settling (0.0 until settled).
+double EqualizerLoudnessMatchResidualDB(void);
 // currently applied K-weighted loudness match gain in dB (0.0 when loudnessMatch is off or in Bypass).
 double EqualizerLoudnessMatchGainDB(void);
 // total latency in samples of Contract B at `rate` (detector alignment + look-ahead), 0 if rate <= 0.
@@ -121,6 +136,9 @@ typedef struct {
     EqualizerProtectionState protectionState;
     double loudnessMatchDB;
     bool loudnessMatchLocked;
+    EqualizerLoudnessMatchState loudnessMatchState;
+    double loudnessMatchProgressSeconds;
+    double loudnessMatchResidualDB;
     bool abReferenceActive;
 } EqualizerStats;
 

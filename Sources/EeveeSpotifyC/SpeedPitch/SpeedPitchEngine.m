@@ -15,7 +15,8 @@ static const double kOffAfter = 1.5;
 // an output silent this long hands the unit to one with sound, checked every kCheckEvery while two run.
 static const double kSilentFor = 1, kCheckEvery = 0.5;
 
-enum { kMaxOutputs = 8, kUnitCacheSlots = 4 };
+enum { kMaxOutputs = kEeveeMaxOutputs, kUnitCacheSlots = kEeveeUnitCacheSlots };
+enum { kQuiescePolls = 400, kQuiescePollUs = 250 };
 
 #pragma mark - state
 
@@ -29,17 +30,7 @@ static atomic_uint_fast64_t sg_outputGen = 0;
 static atomic_uint_fast64_t sg_resetReqGen = 0;
 static atomic_uint_fast64_t sg_resetAckGen = 0;
 
-typedef struct {
-    EeveeTimePitch *unit;
-    BOOL pull;
-    double rate;
-    UInt32 channels;
-    UInt32 formatFlags;
-    uint64_t lastUsed;
-} CachedUnit;
-
-static CachedUnit sg_unitCache[kUnitCacheSlots];
-static uint64_t sg_cacheClock;
+static EeveeTimePitchCache sg_unitCache;
 
 typedef struct {
     _Atomic double rate;
@@ -57,21 +48,19 @@ typedef struct {
     atomic_uint chunk;
     Float64 sourceTime;                      // its render thread only
     Format client, hardware;                 // what feed() fills, and what render notifies get
-    atomic_bool running, busy;
+    atomic_bool running;
     atomic_uint_fast64_t loudAt;             // host time of its last buffer with sound
     uint64_t order, eventAt;                 // when Spotify last started or connected it (sg_outputsLock)
     BOOL listened;
 } Output;
 
 static Output sg_outputs[kMaxOutputs];
-static _Atomic(Output *) sg_music;           // the music's output, which carries the unit (see choose())
 static pthread_mutex_t sg_outputsLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static dispatch_queue_t sg_outputsQueue;
 static BOOL sg_reachable;                    // Spotify's AudioOutputUnitStart could be rebound or hooked
 
-// the unit in use and whether the render thread runs it: in the music's chain (pull), else in place (pitch only).
-static _Atomic(EeveeTimePitch *) sg_pull, sg_inPlace;
-static atomic_bool sg_engaged;
+// Shared Dekker seq_cst render admission gate, active slots, and busy/dispose tracking (TimePitch.h/.m).
+static EeveeRenderGate sg_gate = { .musicIndex = -1 };
 static pthread_mutex_t sg_buildLock = PTHREAD_MUTEX_INITIALIZER;
 
 static double sg_secondsPerTick;
@@ -81,35 +70,23 @@ static BOOL sg_inline;
 #define NOT_SPOTIFY (sg_inline && !EeveeCalledFromSpotify(__builtin_return_address(0)))
 static OSStatus (*sg_setProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
 
-static Output *music(void) {
-    return atomic_load(&sg_music);
+static inline int outputIndexOf(const Output *output) {
+    return (output && output >= sg_outputs && output < sg_outputs + kMaxOutputs) ? (int)(output - sg_outputs) : -1;
 }
 
-// exact integer-frame sample-rate epoch clock (C11-strict wait-free render writer, lock-free seqlock reader, zero truncation drift);
+static Output *music(void) {
+    int idx = atomic_load_explicit(&sg_gate.musicIndex, memory_order_acquire);
+    return (idx >= 0 && idx < kMaxOutputs) ? &sg_outputs[idx] : NULL;
+}
+
+// exact integer-frame sample-rate epoch clock (TimePitch.h/.m C11 seqlock with coherent fallback, zero drift);
 // SpeedPitchClock.x counts with PlayedSeconds and tells from SecondsSincePlayed whether the music plays here.
-static atomic_uint_fast64_t sg_clockSeq = 0;
-static _Atomic double sg_epochBaseSeconds = 0.0;
-static _Atomic double sg_epochRate = 0.0;
-static atomic_uint_fast64_t sg_epochFrames = 0;
+static EeveeEpochClock sg_epochClock;
 static _Atomic uint64_t sg_playedAt;
 
 static void advancePlayedClock(UInt32 count, double rate) {
     if (rate <= 0 || count == 0) return;
-    uint64_t seq = atomic_load_explicit(&sg_clockSeq, memory_order_relaxed);
-    atomic_store_explicit(&sg_clockSeq, seq + 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    double prevRate = atomic_load_explicit(&sg_epochRate, memory_order_relaxed);
-    uint64_t frames = atomic_load_explicit(&sg_epochFrames, memory_order_relaxed);
-    if (prevRate != rate) {
-        if (prevRate > 0.0 && frames > 0) {
-            double base = atomic_load_explicit(&sg_epochBaseSeconds, memory_order_relaxed);
-            atomic_store_explicit(&sg_epochBaseSeconds, base + (double)frames / prevRate, memory_order_relaxed);
-        }
-        atomic_store_explicit(&sg_epochRate, rate, memory_order_relaxed);
-        frames = 0;
-    }
-    atomic_store_explicit(&sg_epochFrames, frames + count, memory_order_relaxed);
-    atomic_store_explicit(&sg_clockSeq, seq + 2, memory_order_release);
+    EeveeEpochClockAdvance(&sg_epochClock, count, rate);
     atomic_store_explicit(&sg_playedAt, mach_absolute_time(), memory_order_relaxed);
 }
 
@@ -160,8 +137,8 @@ static OSStatus pullSource(Output *output, AudioUnit source, const AudioTimeStam
         time.mFlags |= kAudioTimeStampSampleTimeValid;
         AudioUnitRenderActionFlags flags = 0;
         OSStatus status = AudioUnitRender(source, &flags, &time, output->sourceBus, count, target);
-        output->sourceTime += count;
         if (status != noErr) return status;
+        output->sourceTime += count;
         // a buffer marked silent may still hold what was in it before; nothing after this reads the mark.
         if (flags & kAudioUnitRenderAction_OutputIsSilence) {
             silence(target);
@@ -201,13 +178,16 @@ static BOOL fitsUnit(const AudioBufferList *data, UInt32 frames, EeveeTimePitch 
 static OSStatus feed(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                      UInt32 frames, AudioBufferList *data) {
     Output *output = refCon;
-    atomic_store_explicit(&output->busy, true, memory_order_seq_cst);
+    int idx = outputIndexOf(output);
+    bool isMusic = false;
+    // Dekker seq_cst admission: publishes busy=true BEFORE checking pendingDispose, musicIndex, engaged, or pullSlot.
+    EeveeTimePitch *unit = EeveeRenderGateEnter(&sg_gate, idx, true, &isMusic);
     AudioUnit source = atomic_load(&output->source);
     OSStatus status = noErr;
     if (!source) {
         silence(data);
         *flags |= kAudioUnitRenderAction_OutputIsSilence;
-    } else if (output != music()) {
+    } else if (!isMusic) {
         // another chain plays as Spotify made it.
         status = pullSource(output, source, timestamp, frames, data);
     } else if (atomic_load_explicit(&sg_resetReqGen, memory_order_acquire) != atomic_load_explicit(&sg_resetAckGen, memory_order_acquire)) {
@@ -216,10 +196,8 @@ static OSStatus feed(void *refCon, AudioUnitRenderActionFlags *flags, const Audi
         *flags |= kAudioUnitRenderAction_OutputIsSilence;
         status = noErr;
     } else {
-        EeveeTimePitch *unit = atomic_load_explicit(&sg_pull, memory_order_acquire);
         // a unit made for another rate or format passes the sound as it is, until the control thread prepares one.
-        BOOL tried = atomic_load_explicit(&sg_engaged, memory_order_seq_cst) && unit && !EeveeTimePitchIsFailed(unit)
-                     && fitsUnit(data, frames, unit) && EeveeTimePitchSampleRate(unit) == rateOf(&output->client);
+        BOOL tried = unit && fitsUnit(data, frames, unit) && EeveeTimePitchSampleRate(unit) == rateOf(&output->client);
         sg_unitPulled = false;
         status = tried ? EeveeTimePitchRender(unit, frames, data) : -1;
         if (status != noErr && tried && sg_unitPulled) {
@@ -231,7 +209,7 @@ static OSStatus feed(void *refCon, AudioUnitRenderActionFlags *flags, const Audi
             status = pullSource(output, source, timestamp, frames, data);
         }
     }
-    atomic_store_explicit(&output->busy, false, memory_order_release);
+    EeveeRenderGateLeave(&sg_gate, idx);
     return status;
 }
 
@@ -338,18 +316,17 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
     if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
     Output *output = refCon;
     if (hasSound(&output->hardware, *flags, data)) atomic_store_explicit(&output->loudAt, mach_absolute_time(), memory_order_relaxed);
-    if (output != music()) return noErr;
-    atomic_store_explicit(&output->busy, true, memory_order_seq_cst);
-    EeveeTimePitch *unit = NULL;
-    BOOL resetPending = atomic_load_explicit(&sg_resetReqGen, memory_order_acquire) != atomic_load_explicit(&sg_resetAckGen, memory_order_acquire);
-    if (!resetPending && !atomic_load(&output->taken) && atomic_load_explicit(&sg_engaged, memory_order_seq_cst)) {
-        unit = atomic_load_explicit(&sg_inPlace, memory_order_acquire);
-        if (unit && (EeveeTimePitchIsFailed(unit) || EeveeTimePitchSampleRate(unit) != rateOf(&output->hardware))) unit = NULL;
+    int idx = outputIndexOf(output);
+    bool isMusic = false;
+    EeveeTimePitch *unit = EeveeRenderGateEnter(&sg_gate, idx, false, &isMusic);
+    if (isMusic) {
+        BOOL resetPending = atomic_load_explicit(&sg_resetReqGen, memory_order_acquire) != atomic_load_explicit(&sg_resetAckGen, memory_order_acquire);
+        if (resetPending || atomic_load(&output->taken) || (unit && EeveeTimePitchSampleRate(unit) != rateOf(&output->hardware))) {
+            unit = NULL;
+        }
+        if (unit || EqualizerWanted()) processInPlace(output, unit, flags, frames, data);
     }
-    // checked again now that busy is set: reselect() only waits for outputs that are busy, so the music may have
-    // moved since the check above.
-    if (output == music() && (unit || EqualizerWanted())) processInPlace(output, unit, flags, frames, data);
-    atomic_store_explicit(&output->busy, false, memory_order_release);
+    EeveeRenderGateLeave(&sg_gate, idx);
     return noErr;
 }
 
@@ -390,19 +367,18 @@ static Output *outputFor(AudioUnit unit) {
 
 // waits for the output's render in progress, if any, to end. returns YES iff confirmed idle.
 static BOOL waitFor(Output *output) {
-    for (int i = 0; i < 400 && atomic_load_explicit(&output->busy, memory_order_seq_cst); i++) usleep(250);
-    return !atomic_load_explicit(&output->busy, memory_order_seq_cst);
+    return EeveeRenderGateWaitOutput(&sg_gate, outputIndexOf(output), kQuiescePolls, kQuiescePollUs) ? YES : NO;
 }
 
 // stops the render threads using the unit, and returns YES iff every output is confirmed not busy.
-// Dekker seq_cst fence with feed()/rendered() guarantees no render thread can enter the unit after YES.
+// Dekker seq_cst fence with EeveeRenderGateEnter() guarantees no render thread can enter the unit after YES.
 static BOOL disengage(void) {
-    atomic_store_explicit(&sg_engaged, false, memory_order_seq_cst);
-    BOOL allIdle = YES;
-    for (int i = 0; i < kMaxOutputs; i++) {
-        if (!waitFor(&sg_outputs[i])) allIdle = NO;
-    }
-    return allIdle;
+    return EeveeRenderGateDisengage(&sg_gate, kQuiescePolls, kQuiescePollUs) ? YES : NO;
+}
+
+static bool engineQuiesceCallback(void *ctx) {
+    (void)ctx;
+    return EeveeRenderGateDisengage(&sg_gate, kQuiescePolls, kQuiescePollUs);
 }
 
 static void readScope(AudioUnit unit, AudioUnitScope scope, Format *into, AudioStreamBasicDescription *format) {
@@ -493,7 +469,7 @@ static Output *choose(void) {
     int bestRank = -1;
     for (int i = 0; i < kMaxOutputs; i++) {
         Output *output = &sg_outputs[i];
-        if (!atomic_load(&output->unit)) continue;
+        if (!atomic_load(&output->unit) || atomic_load_explicit(&sg_gate.pendingDispose[i], memory_order_acquire)) continue;
         BOOL connected = atomic_load(&output->source) != NULL, running = atomic_load(&output->running);
         if (!running && !connected) continue;
         // loudAt can be stamped after `now` was read: that is sound just now, not a difference to wrap around.
@@ -509,15 +485,25 @@ static Output *choose(void) {
 }
 
 // hands the unit to choose()'s output; applied again when it moved, or `always`.
+// Never switches musicIndex while a render callback exceeds the wait budget; retries cleanly off render thread.
 static void reselect(BOOL always, NSString *why) {
     Output *previous = music(), *next = choose();
     if (next != previous) {
-        disengage();
+        int nextIdx = outputIndexOf(next);
+        if (!EeveeRenderGateTrySwitchMusic(&sg_gate, nextIdx, kQuiescePolls, kQuiescePollUs)) {
+            SPLog(@"audio: render callback did not quiesce before output switch; deferring reselect safely");
+            NSString *retryWhy = [why copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)), sg_outputsQueue, ^{
+                pthread_mutex_lock(&sg_outputsLock);
+                reselect(always, retryWhy);
+                pthread_mutex_unlock(&sg_outputsLock);
+            });
+            return;
+        }
         EqualizerNotifyDiscontinuity();
         atomic_fetch_add_explicit(&sg_outputGen, 1, memory_order_acq_rel);
         // the newest now, so it keeps the unit through a tie with the one it took it from.
         if (next) markEvent(next);
-        atomic_store(&sg_music, next);
         SPLog(@"audio: the unit moves from %@ to %@%@", describe(previous), describe(next), why ? [@", " stringByAppendingString:why] : @"");
     }
     if (next != previous || always) applyToFormat();
@@ -686,33 +672,95 @@ static OSStatus stopOutput(AudioUnit unit) {
 
 static OSStatus (*sg_dispose)(AudioComponentInstance unit);
 
+static void finalizeDeferredOutputDispose(int outputIndex, AudioComponentInstance unit) {
+    pthread_mutex_lock(&sg_outputsLock);
+    if (EeveeRenderGateTryCompleteDispose(&sg_gate, outputIndex, kQuiescePolls, kQuiescePollUs)) {
+        Output *output = &sg_outputs[outputIndex];
+        atomic_store(&output->unit, NULL);
+        updateChecking();
+        reselect(NO, @"deferred output dispose completed");
+        sg_dispose(unit);
+        SPLog(@"audio: deferred output %p disposed once callback exited", unit);
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)), sg_outputsQueue, ^{
+            finalizeDeferredOutputDispose(outputIndex, unit);
+        });
+    }
+    pthread_mutex_unlock(&sg_outputsLock);
+}
+
+static void finalizeDeferredMixerDispose(AudioComponentInstance mixerUnit) {
+    pthread_mutex_lock(&sg_outputsLock);
+    BOOL allIdle = YES;
+    for (int i = 0; i < kMaxOutputs; i++) {
+        if (atomic_load(&sg_outputs[i].unit) && !waitFor(&sg_outputs[i])) allIdle = NO;
+    }
+    if (allIdle) {
+        sg_dispose(mixerUnit);
+        SPLog(@"audio: deferred mixer %p disposed once render callbacks exited", mixerUnit);
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)), sg_outputsQueue, ^{
+            finalizeDeferredMixerDispose(mixerUnit);
+        });
+    }
+    pthread_mutex_unlock(&sg_outputsLock);
+}
+
 // outputs fed by the unit lose it, and its own output is forgotten, before it goes.
+// Never disposes or reuses an Output slot while a render callback is still active past wait budget; defers dispose-once.
 static OSStatus disposeUnit(AudioComponentInstance unit) {
     if (NOT_SPOTIFY) return sg_dispose(unit);
     pthread_mutex_lock(&sg_outputsLock);
     BOOL changed = NO;
+    BOOL deferOutput = NO;
+    BOOL deferMixer = NO;
+    int deferredOutputIdx = -1;
     for (int i = 0; i < kMaxOutputs; i++) {
         Output *output = &sg_outputs[i];
         AudioUnit outputUnit = atomic_load(&output->unit);
         if (!outputUnit) continue;
         if (outputUnit == unit) {
-            if (output == music()) disengage();
             atomic_store(&output->running, false);
             atomic_store(&output->source, NULL);
-            waitFor(output);
-            atomic_store(&output->unit, NULL);
-            SPLog(@"audio: output %p disposed (Spotify's side %.0f Hz)", unit, rateOf(&output->client));
+            EeveeRenderGateRequestDispose(&sg_gate, i);
+            if (EeveeRenderGateTryCompleteDispose(&sg_gate, i, kQuiescePolls, kQuiescePollUs)) {
+                atomic_store(&output->unit, NULL);
+                SPLog(@"audio: output %p disposed (Spotify's side %.0f Hz)", unit, rateOf(&output->client));
+            } else {
+                // Keep output->unit reserved so slot is never reused while callback still runs; defer dispose-once.
+                deferOutput = YES;
+                deferredOutputIdx = i;
+                SPLog(@"audio: output %p busy past quiesce budget; deferring dispose safely", unit);
+            }
             changed = YES;
         } else if (atomic_load(&output->source) == unit) {
             atomic_store(&output->source, NULL);
-            waitFor(output);
-            SPLog(@"audio: mixer %p disposed, output %p plays silence until Spotify connects another", unit, outputUnit);
+            if (!waitFor(output)) {
+                deferMixer = YES;
+                SPLog(@"audio: mixer %p busy past quiesce budget on output %p; deferring dispose safely", unit, outputUnit);
+            } else {
+                SPLog(@"audio: mixer %p disposed, output %p plays silence until Spotify connects another", unit, outputUnit);
+            }
             changed = YES;
         }
     }
     if (changed) {
         updateChecking();
-        reselect(NO, @"a unit disposed");
+        if (!deferOutput) reselect(NO, @"a unit disposed");
+    }
+    if (deferOutput) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)), sg_outputsQueue, ^{
+            finalizeDeferredOutputDispose(deferredOutputIdx, unit);
+        });
+        pthread_mutex_unlock(&sg_outputsLock);
+        return noErr;
+    }
+    if (deferMixer) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)), sg_outputsQueue, ^{
+            finalizeDeferredMixerDispose(unit);
+        });
+        pthread_mutex_unlock(&sg_outputsLock);
+        return noErr;
     }
     // under the lock, so its slot is not used again while its last render may still be running.
     OSStatus status = sg_dispose(unit);
@@ -722,8 +770,8 @@ static OSStatus disposeUnit(AudioComponentInstance unit) {
 
 #pragma mark - engaging the unit
 
-// Multi-key 4-slot AudioUnit cache keyed by (pull, rate, channels, formatFlags) with safe off-render LRU disposal.
-// Never disposes any unit unless disengage() confirms ALL outputs are idle and no active atomic slot points to it.
+// Multi-key 4-slot AudioUnit cache keyed by (pull, rate, channels, formatFlags) backed by shared C EeveeTimePitchCache.
+// Never disposes any unit unless disengage() confirms ALL outputs are idle and active atomic slots are cleared first.
 // Sets *outError = noErr when no active compatible output exists yet (Pending), or a non-zero OSStatus on real failure.
 static EeveeTimePitch *unitForFormat(OSStatus *outError) {
     if (outError) *outError = noErr;
@@ -735,30 +783,14 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
     UInt32 channels = atomic_load(&format->channels);
     UInt32 formatFlags = atomic_load(&format->flags);
     if (rate <= 0 || channels < 1 || channels > kEeveeTimePitchMaxChannels) return NULL;
-    _Atomic(EeveeTimePitch *) *slot = pull ? &sg_pull : &sg_inPlace;
+    _Atomic(EeveeTimePitch *) *slot = pull ? &sg_gate.pullSlot : &sg_gate.inPlaceSlot;
     pthread_mutex_lock(&sg_buildLock);
     EeveeTimePitch *cur = atomic_load_explicit(slot, memory_order_acquire);
     if (cur && !EeveeTimePitchIsFailed(cur) && EeveeTimePitchSampleRate(cur) == rate
         && EeveeTimePitchChannels(cur) == channels && EeveeTimePitchFormatFlags(cur) == formatFlags) {
-        for (int i = 0; i < kUnitCacheSlots; i++) {
-            if (sg_unitCache[i].unit == cur) {
-                sg_unitCache[i].lastUsed = ++sg_cacheClock;
-                break;
-            }
-        }
+        EeveeTimePitchCacheTouch(&sg_unitCache, cur);
         pthread_mutex_unlock(&sg_buildLock);
         return cur;
-    }
-
-    // Look for an existing healthy cached unit for (pull, rate, channels, formatFlags) before allocating.
-    int hit = -1;
-    for (int i = 0; i < kUnitCacheSlots; i++) {
-        CachedUnit *e = &sg_unitCache[i];
-        if (e->unit && !EeveeTimePitchIsFailed(e->unit) && e->pull == pull && e->rate == rate
-            && e->channels == channels && e->formatFlags == formatFlags) {
-            hit = i;
-            break;
-        }
     }
 
     if (!disengage()) {
@@ -768,46 +800,18 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
         return NULL;
     }
 
-    EeveeTimePitch *unit = NULL;
-    if (hit >= 0) {
-        unit = sg_unitCache[hit].unit;
-        sg_unitCache[hit].lastUsed = ++sg_cacheClock;
-    } else {
+    EeveeTimePitch *unit = EeveeTimePitchCacheFindHealthy(&sg_unitCache, pull ? true : false, rate, channels, formatFlags);
+    BOOL cacheHit = (unit != NULL);
+    if (!unit) {
         unit = EeveeTimePitchCreate(rate, channels, formatFlags, pull ? pullForUnit : NULL, NULL);
         if (!unit) {
             if (outError) *outError = kAudioUnitErr_FailedInitialization;
         } else {
-            // Find an empty slot, else any failed slot, else LRU evictable slot not referenced by the OTHER active slot.
-            EeveeTimePitch *otherActive = atomic_load_explicit(pull ? &sg_inPlace : &sg_pull, memory_order_acquire);
-            int targetIdx = -1;
-            for (int i = 0; i < kUnitCacheSlots; i++) {
-                if (!sg_unitCache[i].unit) { targetIdx = i; break; }
-            }
-            if (targetIdx < 0) {
-                for (int i = 0; i < kUnitCacheSlots; i++) {
-                    if (sg_unitCache[i].unit != otherActive && EeveeTimePitchIsFailed(sg_unitCache[i].unit)) {
-                        targetIdx = i;
-                        break;
-                    }
-                }
-            }
-            if (targetIdx < 0) {
-                uint64_t oldest = UINT64_MAX;
-                for (int i = 0; i < kUnitCacheSlots; i++) {
-                    if (sg_unitCache[i].unit == otherActive) continue;
-                    if (sg_unitCache[i].lastUsed < oldest) {
-                        oldest = sg_unitCache[i].lastUsed;
-                        targetIdx = i;
-                    }
-                }
-            }
-            if (targetIdx >= 0) {
-                EeveeTimePitch *evicted = sg_unitCache[targetIdx].unit;
-                // Clear *slot BEFORE disposing evicted so no atomic slot ever points to freed memory.
-                if (evicted && evicted == cur) atomic_store_explicit(slot, NULL, memory_order_release);
-                if (evicted) EeveeTimePitchDispose(evicted);
-                sg_unitCache[targetIdx] = (CachedUnit){unit, pull, rate, channels, formatFlags, ++sg_cacheClock};
-            }
+            EeveeTimePitch *otherActive = atomic_load_explicit(pull ? &sg_gate.inPlaceSlot : &sg_gate.pullSlot, memory_order_acquire);
+            EeveeTimePitch *evicted = EeveeTimePitchCacheStoreOrEvict(&sg_unitCache, unit, pull ? true : false, rate, channels, formatFlags, otherActive);
+            // Clear *slot BEFORE disposing evicted so no atomic slot ever points to freed memory.
+            if (evicted && evicted == cur) atomic_store_explicit(slot, NULL, memory_order_release);
+            if (evicted) EeveeTimePitchDispose(evicted);
         }
     }
 
@@ -819,6 +823,7 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
         OSStatus sres = EeveeTimePitchReset(unit);
         OSStatus st = (sr != noErr) ? sr : ((sp != noErr) ? sp : sres);
         if (st != noErr) {
+            EeveeTimePitchMarkFailed(unit);
             if (outError) *outError = st;
             SPLog(@"audio: parameter sync failed on unit setup (OSStatus %d)", (int)st);
             atomic_store_explicit(slot, NULL, memory_order_release);
@@ -827,7 +832,7 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
         }
     }
     atomic_store_explicit(slot, unit, memory_order_release);
-    if (hit < 0) {
+    if (!cacheHit) {
         EeveeTimePitchStats stats = unit ? EeveeTimePitchReadStats(unit) : (EeveeTimePitchStats){0};
         SPLog(@"%@ %@ for %.0f Hz, %u ch (flags 0x%x)%@%@", unit ? @"a unit" : @"no unit", pull ? @"in the chain" : @"in place",
               rate, (unsigned)channels, (unsigned)formatFlags,
@@ -842,7 +847,7 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
 }
 
 static void report(void) {
-    EeveeTimePitch *unit = atomic_load_explicit(tapped() ? &sg_pull : &sg_inPlace, memory_order_acquire);
+    EeveeTimePitch *unit = atomic_load_explicit(tapped() ? &sg_gate.pullSlot : &sg_gate.inPlaceSlot, memory_order_acquire);
     if (!unit) return;
     EeveeTimePitchStats stats = EeveeTimePitchReadStats(unit);
     SPLog(@"%.2fx, %+.2f st, %u underruns, %u failures, largest pull %u, %.1f s of input [peakLock=%@, overlap=%@]",
@@ -851,41 +856,29 @@ static void report(void) {
           stats.overlapKnown ? [NSString stringWithFormat:@"%.1f", stats.overlap] : @"n/a");
 }
 
-// moves the unit, reset, between stretching and resampling when the settings now call for the other.
-static OSStatus switchIfAsked(EeveeTimePitch *unit) {
-    if (!atomic_load_explicit(&sg_engaged, memory_order_acquire) || !EeveeTimePitchSwitchPending(unit)) return noErr;
-    if (!disengage()) return kAudioUnitErr_CannotDoInCurrentContext;
-    OSStatus status = EeveeTimePitchReset(unit);
-    if (status == noErr) atomic_store_explicit(&sg_engaged, true, memory_order_seq_cst);
-    return status;
-}
-
-// Reconciles engine/UI/clock truth whenever a parameter apply or unit reset fails.
-static OSStatus handleApplyFailure(EeveeTimePitch *unit, OSStatus err) {
-    if (unit && EeveeTimePitchIsFailed(unit)) {
-        // Double failure poisoned the AudioUnit; render thread bypasses failed units, so reflect true 1x / 0 st bypass.
-        atomic_store_explicit(&sg_engaged, false, memory_order_seq_cst);
-        sg_requestedSpeed = 1.0f;
-        sg_appliedSpeed = 1.0f;
-        sg_requestedSemitones = 0.0f;
-        sg_appliedSemitones = 0.0f;
-        atomic_store_explicit(&sg_anySpeed, 1.0f, memory_order_release);
+// Reconciles engine/UI/clock truth whenever a parameter apply or unit setup fails.
+static OSStatus reconcileTxResult(const EeveeTimePitchTxResult *tx, float attemptedSpeed, float attemptedSemi) {
+    sg_requestedSpeed = tx->finalSpeed;
+    sg_appliedSpeed = tx->finalSpeed;
+    sg_requestedSemitones = tx->finalSemitones;
+    sg_appliedSemitones = tx->finalSemitones;
+    atomic_store_explicit(&sg_anySpeed, tx->finalSpeed, memory_order_release);
+    atomic_store_explicit(&sg_gate.engaged, tx->shouldEngage, memory_order_seq_cst);
+    if (tx->poisoned) {
         SpeedPitchMixerLimitSetSpeed(1.0f);
         SpeedPitchClockRevert(1.0f);
-    } else {
-        sg_requestedSpeed = sg_appliedSpeed;
-        sg_requestedSemitones = sg_appliedSemitones;
-        if (unit && (sg_appliedSpeed != 1.0f || sg_appliedSemitones != 0.0f)
-            && !atomic_load_explicit(&sg_engaged, memory_order_acquire)) {
-            atomic_store_explicit(&sg_engaged, true, memory_order_seq_cst);
-        }
+        SPLog(@"AudioUnit transaction/rollback failed for %.2fx / %+.2f st (OSStatus %d); poisoned unit bypassed to 1.00x / 0 st",
+              attemptedSpeed, attemptedSemi, (int)tx->status);
+    } else if (tx->status != noErr) {
+        SPLog(@"AudioUnit rejected %.2fx / %+.2f st (OSStatus %d); verified rollback to %.2fx / %+.2f st",
+              attemptedSpeed, attemptedSemi, (int)tx->status, tx->finalSpeed, tx->finalSemitones);
     }
-    atomic_store_explicit(&sg_applyState, EeveeSpeedPitchApplyStateFailed, memory_order_release);
-    atomic_store_explicit(&sg_lastError, err, memory_order_release);
-    return err;
+    atomic_store_explicit(&sg_applyState, tx->status == noErr ? EeveeSpeedPitchApplyStateApplied : EeveeSpeedPitchApplyStateFailed, memory_order_release);
+    atomic_store_explicit(&sg_lastError, tx->status, memory_order_release);
+    return tx->status;
 }
 
-// puts the unit in or takes it out for the requested speed and pitch; returns OSStatus and rolls back on error.
+// puts the unit in or takes it out for the requested speed and pitch via shared C EeveeTimePitchApplyTransaction.
 static OSStatus apply(void) {
     float attemptedSpeed = sg_requestedSpeed;
     float attemptedSemi = sg_requestedSemitones;
@@ -894,7 +887,7 @@ static OSStatus apply(void) {
     NSUInteger thisChange = ++change;
     if (normal) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kOffAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (thisChange != change || sg_appliedSpeed != 1.0f || sg_appliedSemitones != 0.0f || !atomic_load(&sg_engaged)) return;
+            if (thisChange != change || sg_appliedSpeed != 1.0f || sg_appliedSemitones != 0.0f || !atomic_load(&sg_gate.engaged)) return;
             report();
             disengage();
         });
@@ -903,10 +896,17 @@ static OSStatus apply(void) {
     EeveeTimePitch *unit = unitForFormat(&unitErr);
     if (!unit) {
         if (unitErr != noErr) {
-            // Active compatible output exists, but AudioUnit creation/quiesce/sync failed: never pretend applied.
-            SPLog(@"AudioUnit unavailable for %.2fx / %+.2f st (OSStatus %d), kept %.2fx / %+.2f st",
-                  attemptedSpeed, attemptedSemi, (int)unitErr, sg_appliedSpeed, sg_appliedSemitones);
-            return handleApplyFailure(NULL, unitErr);
+            EeveeTimePitch *cur = atomic_load_explicit(tapped() ? &sg_gate.pullSlot : &sg_gate.inPlaceSlot, memory_order_acquire);
+            BOOL haveHealthy = (cur != NULL && !EeveeTimePitchIsFailed(cur));
+            BOOL prevActive = (sg_appliedSpeed != 1.0f || sg_appliedSemitones != 0.0f);
+            EeveeTimePitchTxResult fail = {
+                .status = unitErr,
+                .poisoned = !haveHealthy,
+                .shouldEngage = haveHealthy && prevActive,
+                .finalSpeed = haveHealthy ? sg_appliedSpeed : 1.0f,
+                .finalSemitones = haveHealthy ? sg_appliedSemitones : 0.0f,
+            };
+            return reconcileTxResult(&fail, attemptedSpeed, attemptedSemi);
         }
         static int logged;
         if (!normal && logged++ < 3) SPLog(@"Spotify's output has not started, or is in a format the unit does not take; pending until output starts");
@@ -923,46 +923,19 @@ static OSStatus apply(void) {
         return noErr;
     }
 
-    float prevRate = EeveeTimePitchAppliedRate(unit);
-    float prevSemi = EeveeTimePitchAppliedSemitones(unit);
-    OSStatus sr = EeveeTimePitchSetRate(unit, tapped() ? attemptedSpeed : 1.0f);
-    if (sr != noErr) {
-        SPLog(@"AudioUnit rejected rate %.2fx (OSStatus %d), rolled back to %.2fx", attemptedSpeed, (int)sr, sg_appliedSpeed);
-        return handleApplyFailure(unit, sr);
-    }
-    OSStatus sp = EeveeTimePitchSetSemitones(unit, attemptedSemi);
-    if (sp != noErr) {
-        // Roll back rate if it changed in this transaction so applied state remains consistent.
-        EeveeTimePitchSetRate(unit, prevRate);
-        SPLog(@"AudioUnit rejected pitch %+.2f st (OSStatus %d), rolled back to %+.2f st", attemptedSemi, (int)sp, sg_appliedSemitones);
-        return handleApplyFailure(unit, sp);
-    }
-
-    if (!normal && !atomic_load_explicit(&sg_engaged, memory_order_acquire)) {
-        if (!disengage()) {
-            EeveeTimePitchSetRate(unit, prevRate);
-            EeveeTimePitchSetSemitones(unit, prevSemi);
-            return handleApplyFailure(unit, kAudioUnitErr_CannotDoInCurrentContext);
-        }
-        OSStatus sres = EeveeTimePitchReset(unit);
-        if (sres != noErr) {
-            return handleApplyFailure(unit, sres);
-        }
-        atomic_store_explicit(&sg_engaged, true, memory_order_seq_cst);
-    }
-    OSStatus sw = switchIfAsked(unit);
-    if (sw != noErr) {
-        EeveeTimePitchSetRate(unit, prevRate);
-        EeveeTimePitchSetSemitones(unit, prevSemi);
-        return handleApplyFailure(unit, sw);
-    }
-
-    sg_appliedSpeed = attemptedSpeed;
-    sg_appliedSemitones = attemptedSemi;
-    atomic_store_explicit(&sg_anySpeed, sg_appliedSpeed, memory_order_release);
-    atomic_store_explicit(&sg_applyState, EeveeSpeedPitchApplyStateApplied, memory_order_release);
-    atomic_store_explicit(&sg_lastError, noErr, memory_order_release);
-    return noErr;
+    BOOL engagedNow = atomic_load_explicit(&sg_gate.engaged, memory_order_acquire);
+    EeveeTimePitchTxResult tx = EeveeTimePitchApplyTransaction(
+        unit,
+        tapped() ? true : false,
+        attemptedSpeed,
+        attemptedSemi,
+        sg_appliedSpeed,
+        sg_appliedSemitones,
+        engagedNow ? true : false,
+        engineQuiesceCallback,
+        NULL
+    );
+    return reconcileTxResult(&tx, attemptedSpeed, attemptedSemi);
 }
 
 // a new output or format: the unit and the equalizer are made again for it.
@@ -1028,6 +1001,7 @@ static void rebind(void) {
 #pragma mark - SpeedPitchPrivate.h
 
 BOOL SpeedPitchEngineInstall(BOOL follows, BOOL *canSpeed) {
+    EeveeRenderGateInit(&sg_gate);
     atomic_store(&sg_follows, follows);
     rebind();
     *canSpeed = sg_setProperty != NULL;
@@ -1045,22 +1019,7 @@ float SpeedPitchEngineSpeed(void) {
 }
 
 double SpeedPitchEnginePlayedSeconds(void) {
-    for (int attempt = 0; attempt < 32; attempt++) {
-        uint64_t s1 = atomic_load_explicit(&sg_clockSeq, memory_order_acquire);
-        if (s1 & 1u) continue;
-        double base = atomic_load_explicit(&sg_epochBaseSeconds, memory_order_relaxed);
-        double rate = atomic_load_explicit(&sg_epochRate, memory_order_relaxed);
-        uint64_t frames = atomic_load_explicit(&sg_epochFrames, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        uint64_t s2 = atomic_load_explicit(&sg_clockSeq, memory_order_relaxed);
-        if (s1 == s2) {
-            return base + (rate > 0.0 ? (double)frames / rate : 0.0);
-        }
-    }
-    double base = atomic_load_explicit(&sg_epochBaseSeconds, memory_order_relaxed);
-    double rate = atomic_load_explicit(&sg_epochRate, memory_order_relaxed);
-    uint64_t frames = atomic_load_explicit(&sg_epochFrames, memory_order_relaxed);
-    return base + (rate > 0.0 ? (double)frames / rate : 0.0);
+    return EeveeEpochClockRead(&sg_epochClock);
 }
 
 double SpeedPitchEngineSecondsSincePlayed(void) {
@@ -1073,8 +1032,8 @@ static void performPendingUnitReset(void) {
     uint64_t req = atomic_load_explicit(&sg_resetReqGen, memory_order_acquire);
     if (req != atomic_load_explicit(&sg_resetAckGen, memory_order_acquire)) {
         if (disengage()) {
-            EeveeTimePitch *p = atomic_load_explicit(&sg_pull, memory_order_acquire);
-            EeveeTimePitch *ip = atomic_load_explicit(&sg_inPlace, memory_order_acquire);
+            EeveeTimePitch *p = atomic_load_explicit(&sg_gate.pullSlot, memory_order_acquire);
+            EeveeTimePitch *ip = atomic_load_explicit(&sg_gate.inPlaceSlot, memory_order_acquire);
             OSStatus sp = p ? EeveeTimePitchReset(p) : noErr;
             OSStatus sip = ip ? EeveeTimePitchReset(ip) : noErr;
             atomic_store_explicit(&sg_resetAckGen, req, memory_order_release);
@@ -1082,7 +1041,7 @@ static void performPendingUnitReset(void) {
             EeveeTimePitch *cur = tapped() ? p : ip;
             OSStatus curErr = tapped() ? sp : sip;
             if (active && cur && curErr == noErr && !EeveeTimePitchIsFailed(cur)) {
-                atomic_store_explicit(&sg_engaged, true, memory_order_seq_cst);
+                atomic_store_explicit(&sg_gate.engaged, true, memory_order_seq_cst);
             } else if (active && curErr != noErr) {
                 sg_requestedSpeed = 1.0f;
                 sg_appliedSpeed = 1.0f;
@@ -1107,9 +1066,9 @@ static void performPendingUnitReset(void) {
 void SpeedPitchEngineResetUnit(void) {
     // Always notify EQ of seek/skip discontinuity.
     EqualizerNotifyDiscontinuity();
-    BOOL hasTimePitch = atomic_load_explicit(&sg_engaged, memory_order_acquire)
-                        || atomic_load_explicit(&sg_pull, memory_order_acquire) != NULL
-                        || atomic_load_explicit(&sg_inPlace, memory_order_acquire) != NULL;
+    BOOL hasTimePitch = atomic_load_explicit(&sg_gate.engaged, memory_order_acquire)
+                        || atomic_load_explicit(&sg_gate.pullSlot, memory_order_acquire) != NULL
+                        || atomic_load_explicit(&sg_gate.inPlaceSlot, memory_order_acquire) != NULL;
     if (!hasTimePitch) return;
     // Immediate generation bump mutes stale audio on render thread on the very next callback,
     // while AudioUnitReset executes strictly off the render thread on main queue.
@@ -1152,12 +1111,12 @@ BOOL SpeedPitchEngineFollows(void) {
 OSStatus SpeedPitchEngineSetFollows(BOOL follows) {
     BOOL prev = atomic_load_explicit(&sg_follows, memory_order_acquire);
     atomic_store_explicit(&sg_follows, follows, memory_order_release);
-    EeveeTimePitch *unit = atomic_load_explicit(&sg_pull, memory_order_acquire);
+    EeveeTimePitch *unit = atomic_load_explicit(&sg_gate.pullSlot, memory_order_acquire);
     if (unit) EeveeTimePitchSetFollows(unit, follows);
     OSStatus status = apply();
     if (status != noErr) {
         atomic_store_explicit(&sg_follows, prev, memory_order_release);
-        EeveeTimePitch *cur = atomic_load_explicit(&sg_pull, memory_order_acquire);
+        EeveeTimePitch *cur = atomic_load_explicit(&sg_gate.pullSlot, memory_order_acquire);
         if (cur) EeveeTimePitchSetFollows(cur, prev);
     }
     return status;

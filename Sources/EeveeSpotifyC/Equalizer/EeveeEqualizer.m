@@ -7,7 +7,8 @@
 
 _Static_assert(EeveeEqualizerBandCount == kEqualizerBands && EeveeEqualizerMaxCorrection == kEqualizerMaxCorrection
                && (int)EeveeEqualizerFilterHighShelf == (int)EqualizerHighShelf
-               && (int)EeveeEqualizerProtectionContentionMuted == (int)EqualizerProtectionContentionMuted, "one size");
+               && (int)EeveeEqualizerProtectionContentionMuted == (int)EqualizerProtectionContentionMuted
+               && (int)EeveeEqualizerLoudnessMatchStateLimited == (int)EqualizerLoudnessMatchLimited, "one size");
 
 static const double kReportAfter = 3.0;
 
@@ -54,6 +55,16 @@ static NSString *protectionStateName(EqualizerProtectionState state) {
     return @"unknown";
 }
 
+static NSString *matchStateName(EqualizerLoudnessMatchState state) {
+    switch (state) {
+        case EqualizerLoudnessMatchOff: return @"off";
+        case EqualizerLoudnessMatchMeasuring: return @"measuring";
+        case EqualizerLoudnessMatchLocked: return @"locked";
+        case EqualizerLoudnessMatchLimited: return @"limited";
+    }
+    return @"unknown";
+}
+
 static void report(void) {
     static EqualizerStats last;
     EqualizerStats now = EqualizerReadStats();
@@ -65,12 +76,13 @@ static void report(void) {
                       : sg_preventClipping ? [NSString stringWithFormat:@"true-peak limiter on, preamp %+.1f dB, peaks at +%.2f dB, trim %.2f dB",
                                               preamp, sg_peak, now.trim]
                                            : [NSString stringWithFormat:@"clip prevention off, preamp %+.1f dB, peaks at +%.2f dB", preamp, sg_peak];
-    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; A/B=%@ match=%@ (%+.2f dB, %@); state %@ (%@), gen %llu/%llu/%llu; since the last report %llu buffers run, "
+    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; A/B=%@ match=%@ (%+.2f dB, %@, %.1fs, res %+.2f dB); state %@ (%@), gen %llu/%llu/%llu; since the last report %llu buffers run, "
           @"%llu limited, %llu for another rate, %llu refused, %llu passed over, %llu cleared after a fault",
           sg_on ? @"on" : @"off", rate, [bands componentsJoinedByString:@" "], sg_correctionCount,
           sg_correctionCount > 0 ? sg_correctionPreamp : 0.0, level,
           now.abReferenceActive ? @"A(ref)" : @"B(eq)",
-          sg_loudnessMatch ? @"on" : @"off", now.loudnessMatchDB, now.loudnessMatchLocked ? @"locked" : @"unlocked",
+          sg_loudnessMatch ? @"on" : @"off", now.loudnessMatchDB, matchStateName(now.loudnessMatchState),
+          now.loudnessMatchProgressSeconds, now.loudnessMatchResidualDB,
           protectionStateName(now.protectionState), now.transitionComplete ? @"steady" : @"transitioning",
           (unsigned long long)now.appliedGeneration, (unsigned long long)now.acceptedGeneration, (unsigned long long)sg_lastPublishedGen,
           now.run - last.run, now.limited - last.limited, now.otherRate - last.otherRate, now.refused - last.refused,
@@ -131,6 +143,18 @@ BOOL EeveeEqualizerIsABReferenceActive(void) {
 
 BOOL EeveeEqualizerIsLoudnessMatchLocked(void) {
     return EqualizerIsLoudnessMatchLocked();
+}
+
+EeveeEqualizerLoudnessMatchState EeveeEqualizerCurrentLoudnessMatchState(void) {
+    return (EeveeEqualizerLoudnessMatchState)EqualizerCurrentLoudnessMatchState();
+}
+
+double EeveeEqualizerLoudnessMatchProgressSeconds(void) {
+    return EqualizerLoudnessMatchProgressSeconds();
+}
+
+double EeveeEqualizerLoudnessMatchResidualDB(void) {
+    return EqualizerLoudnessMatchResidualDB();
 }
 
 double EeveeEqualizerLoudnessMatchGainDB(void) {

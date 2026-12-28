@@ -3,6 +3,7 @@
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
+#import <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -41,6 +42,15 @@ struct EeveeTimePitch {
     atomic_uint underruns, failures, largestPull;
     atomic_uint_fast64_t consumed;
 };
+
+static void sleepMicros(unsigned int us) {
+    if (us == 0) return;
+    struct timespec ts = {
+        .tv_sec = (time_t)(us / 1000000u),
+        .tv_nsec = (long)((us % 1000000u) * 1000u),
+    };
+    nanosleep(&ts, NULL);
+}
 
 static OSStatus input(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                       UInt32 frames, AudioBufferList *data) {
@@ -211,6 +221,11 @@ bool EeveeTimePitchIsFailed(const EeveeTimePitch *unit) {
     return !unit || atomic_load_explicit(&unit->failed, memory_order_acquire);
 }
 
+void EeveeTimePitchMarkFailed(EeveeTimePitch *unit) {
+    if (!unit) return;
+    atomic_store_explicit(&unit->failed, true, memory_order_release);
+}
+
 float EeveeTimePitchAppliedRate(const EeveeTimePitch *unit) {
     return unit ? atomic_load_explicit(&unit->rate, memory_order_acquire) : 1.0f;
 }
@@ -349,4 +364,300 @@ EeveeTimePitchStats EeveeTimePitchReadStats(EeveeTimePitch *unit) {
         unit->overlapKnown,
         unit->overlap,
     };
+}
+
+/* === Production Engine Core Primitives === */
+
+static EeveeTimePitchTxResult txFailResult(EeveeTimePitch *unit, OSStatus primaryErr,
+                                           float prevAppliedSpeed, float prevAppliedSemitones,
+                                           bool allowReengageIfHealthy) {
+    bool poisoned = !unit || EeveeTimePitchIsFailed(unit);
+    if (poisoned) {
+        return (EeveeTimePitchTxResult){
+            .status = primaryErr,
+            .poisoned = true,
+            .shouldEngage = false,
+            .finalSpeed = 1.0f,
+            .finalSemitones = 0.0f,
+        };
+    }
+    bool prevActive = (prevAppliedSpeed != 1.0f || prevAppliedSemitones != 0.0f);
+    return (EeveeTimePitchTxResult){
+        .status = primaryErr,
+        .poisoned = false,
+        .shouldEngage = allowReengageIfHealthy && prevActive,
+        .finalSpeed = prevAppliedSpeed,
+        .finalSemitones = prevAppliedSemitones,
+    };
+}
+
+static void rollbackOrPoison(EeveeTimePitch *unit, float prevRate, float prevSemi, bool restoreRate, bool restoreSemi) {
+    if (!unit) return;
+    OSStatus rb1 = restoreRate ? EeveeTimePitchSetRate(unit, prevRate) : noErr;
+    OSStatus rb2 = restoreSemi ? EeveeTimePitchSetSemitones(unit, prevSemi) : noErr;
+    if (rb1 != noErr || rb2 != noErr) {
+        EeveeTimePitchMarkFailed(unit);
+    }
+}
+
+EeveeTimePitchTxResult EeveeTimePitchApplyTransaction(
+    EeveeTimePitch *unit,
+    bool tapped,
+    float attemptedSpeed,
+    float attemptedSemitones,
+    float prevAppliedSpeed,
+    float prevAppliedSemitones,
+    bool currentlyEngaged,
+    EeveeTimePitchQuiesceFn quiesceFn,
+    void *quiesceCtx) {
+    if (!unit || EeveeTimePitchIsFailed(unit)) {
+        return txFailResult(unit, kAudioUnitErr_Uninitialized, prevAppliedSpeed, prevAppliedSemitones, false);
+    }
+    float prevRate = EeveeTimePitchAppliedRate(unit);
+    float prevSemi = EeveeTimePitchAppliedSemitones(unit);
+    bool normal = (attemptedSpeed == 1.0f && attemptedSemitones == 0.0f);
+
+    OSStatus sr = EeveeTimePitchSetRate(unit, tapped ? attemptedSpeed : 1.0f);
+    if (sr != noErr) {
+        return txFailResult(unit, sr, prevAppliedSpeed, prevAppliedSemitones, true);
+    }
+
+    OSStatus sp = EeveeTimePitchSetSemitones(unit, attemptedSemitones);
+    if (sp != noErr) {
+        rollbackOrPoison(unit, prevRate, prevSemi, true, false);
+        return txFailResult(unit, sp, prevAppliedSpeed, prevAppliedSemitones, true);
+    }
+
+    bool engagedNow = currentlyEngaged;
+    if (!normal && !engagedNow) {
+        if (!quiesceFn || !quiesceFn(quiesceCtx)) {
+            rollbackOrPoison(unit, prevRate, prevSemi, true, true);
+            return txFailResult(unit, kAudioUnitErr_CannotDoInCurrentContext, prevAppliedSpeed, prevAppliedSemitones, false);
+        }
+        OSStatus sres = EeveeTimePitchReset(unit);
+        if (sres != noErr) {
+            EeveeTimePitchMarkFailed(unit);
+            return txFailResult(unit, sres, prevAppliedSpeed, prevAppliedSemitones, false);
+        }
+        engagedNow = true;
+    }
+
+    if (engagedNow && EeveeTimePitchSwitchPending(unit)) {
+        if (!quiesceFn || !quiesceFn(quiesceCtx)) {
+            rollbackOrPoison(unit, prevRate, prevSemi, true, true);
+            return txFailResult(unit, kAudioUnitErr_CannotDoInCurrentContext, prevAppliedSpeed, prevAppliedSemitones, true);
+        }
+        OSStatus sw = EeveeTimePitchReset(unit);
+        if (sw != noErr) {
+            EeveeTimePitchMarkFailed(unit);
+            return txFailResult(unit, sw, prevAppliedSpeed, prevAppliedSemitones, false);
+        }
+        engagedNow = true;
+    }
+
+    return (EeveeTimePitchTxResult){
+        .status = noErr,
+        .poisoned = false,
+        .shouldEngage = engagedNow,
+        .finalSpeed = attemptedSpeed,
+        .finalSemitones = attemptedSemitones,
+    };
+}
+
+void EeveeEpochClockAdvance(EeveeEpochClock *clock, UInt32 count, double rate) {
+    if (!clock || rate <= 0.0 || count == 0) return;
+    uint64_t seq = atomic_load_explicit(&clock->seq, memory_order_relaxed);
+    atomic_store_explicit(&clock->seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    double prevRate = atomic_load_explicit(&clock->rate, memory_order_relaxed);
+    uint64_t frames = atomic_load_explicit(&clock->frames, memory_order_relaxed);
+    double base = atomic_load_explicit(&clock->baseSeconds, memory_order_relaxed);
+    if (prevRate != rate) {
+        if (prevRate > 0.0 && frames > 0) {
+            base += (double)frames / prevRate;
+            atomic_store_explicit(&clock->baseSeconds, base, memory_order_relaxed);
+        }
+        atomic_store_explicit(&clock->rate, rate, memory_order_relaxed);
+        frames = 0;
+    }
+    frames += count;
+    atomic_store_explicit(&clock->frames, frames, memory_order_relaxed);
+    double coherent = base + (double)frames / rate;
+    atomic_store_explicit(&clock->lastCoherentSeconds, coherent, memory_order_relaxed);
+    atomic_store_explicit(&clock->seq, seq + 2u, memory_order_release);
+}
+
+double EeveeEpochClockRead(EeveeEpochClock *clock) {
+    if (!clock) return 0.0;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint64_t s1 = atomic_load_explicit(&clock->seq, memory_order_acquire);
+        if (s1 & 1u) continue;
+        double base = atomic_load_explicit(&clock->baseSeconds, memory_order_relaxed);
+        double rate = atomic_load_explicit(&clock->rate, memory_order_relaxed);
+        uint64_t frames = atomic_load_explicit(&clock->frames, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&clock->seq, memory_order_relaxed);
+        if (s1 == s2) {
+            return base + (rate > 0.0 ? (double)frames / rate : 0.0);
+        }
+    }
+    // Contention fallback: return single atomic coherent snapshot (NEVER a torn cross-epoch tuple!).
+    return atomic_load_explicit(&clock->lastCoherentSeconds, memory_order_acquire);
+}
+
+EeveeTimePitch *EeveeTimePitchCacheFindHealthy(EeveeTimePitchCache *cache, bool pull, double rate,
+                                               UInt32 channels, UInt32 formatFlags) {
+    if (!cache) return NULL;
+    for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+        EeveeCachedUnit *e = &cache->slots[i];
+        if (e->unit && !EeveeTimePitchIsFailed(e->unit) && e->pull == pull && e->rate == rate
+            && e->channels == channels && e->formatFlags == formatFlags) {
+            e->lastUsed = ++cache->clock;
+            return e->unit;
+        }
+    }
+    return NULL;
+}
+
+void EeveeTimePitchCacheTouch(EeveeTimePitchCache *cache, const EeveeTimePitch *unit) {
+    if (!cache || !unit) return;
+    for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+        if (cache->slots[i].unit == unit) {
+            cache->slots[i].lastUsed = ++cache->clock;
+            return;
+        }
+    }
+}
+
+EeveeTimePitch *EeveeTimePitchCacheStoreOrEvict(EeveeTimePitchCache *cache, EeveeTimePitch *newUnit,
+                                                bool pull, double rate, UInt32 channels, UInt32 formatFlags,
+                                                const EeveeTimePitch *otherActive) {
+    if (!cache || !newUnit) return NULL;
+    int targetIdx = -1;
+    for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+        if (!cache->slots[i].unit) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx < 0) {
+        // Priority 2: reclaim failed/poisoned slots not held by otherActive.
+        for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+            if (cache->slots[i].unit != otherActive && EeveeTimePitchIsFailed(cache->slots[i].unit)) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx < 0) {
+        // Priority 3: LRU eviction excluding otherActive.
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+            if (cache->slots[i].unit == otherActive) continue;
+            if (cache->slots[i].lastUsed < oldest) {
+                oldest = cache->slots[i].lastUsed;
+                targetIdx = i;
+            }
+        }
+    }
+    if (targetIdx < 0) return NULL;
+    EeveeTimePitch *evicted = cache->slots[targetIdx].unit;
+    cache->slots[targetIdx] = (EeveeCachedUnit){newUnit, pull, rate, channels, formatFlags, ++cache->clock};
+    return evicted;
+}
+
+void EeveeTimePitchCacheDisposeAll(EeveeTimePitchCache *cache) {
+    if (!cache) return;
+    for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+        if (cache->slots[i].unit) {
+            EeveeTimePitchDispose(cache->slots[i].unit);
+            cache->slots[i] = (EeveeCachedUnit){0};
+        }
+    }
+}
+
+void EeveeRenderGateInit(EeveeRenderGate *gate) {
+    if (!gate) return;
+    atomic_store_explicit(&gate->engaged, false, memory_order_relaxed);
+    atomic_store_explicit(&gate->musicIndex, -1, memory_order_relaxed);
+    atomic_store_explicit(&gate->pullSlot, NULL, memory_order_relaxed);
+    atomic_store_explicit(&gate->inPlaceSlot, NULL, memory_order_relaxed);
+    for (int i = 0; i < kEeveeMaxOutputs; i++) {
+        atomic_store_explicit(&gate->busy[i], false, memory_order_relaxed);
+        atomic_store_explicit(&gate->pendingDispose[i], false, memory_order_relaxed);
+    }
+}
+
+EeveeTimePitch *EeveeRenderGateEnter(EeveeRenderGate *gate, int outputIndex, bool pull, bool *outIsMusic) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) {
+        if (outIsMusic) *outIsMusic = false;
+        return NULL;
+    }
+    // Dekker half 1: publish busy=true (seq_cst) BEFORE reading pendingDispose, musicIndex, engaged, or any unit pointer.
+    atomic_store_explicit(&gate->busy[outputIndex], true, memory_order_seq_cst);
+    if (atomic_load_explicit(&gate->pendingDispose[outputIndex], memory_order_acquire)) {
+        if (outIsMusic) *outIsMusic = false;
+        return NULL;
+    }
+    bool isMusic = (atomic_load_explicit(&gate->musicIndex, memory_order_seq_cst) == outputIndex);
+    if (outIsMusic) *outIsMusic = isMusic;
+    if (!isMusic) return NULL;
+    if (!atomic_load_explicit(&gate->engaged, memory_order_seq_cst)) return NULL;
+    EeveeTimePitch *unit = atomic_load_explicit(pull ? &gate->pullSlot : &gate->inPlaceSlot, memory_order_acquire);
+    if (unit && EeveeTimePitchIsFailed(unit)) return NULL;
+    return unit;
+}
+
+void EeveeRenderGateLeave(EeveeRenderGate *gate, int outputIndex) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return;
+    atomic_store_explicit(&gate->busy[outputIndex], false, memory_order_release);
+}
+
+bool EeveeRenderGateWaitOutput(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return true;
+    for (int i = 0; i < maxPolls && atomic_load_explicit(&gate->busy[outputIndex], memory_order_seq_cst); i++) {
+        sleepMicros(pollUs);
+    }
+    return !atomic_load_explicit(&gate->busy[outputIndex], memory_order_seq_cst);
+}
+
+bool EeveeRenderGateDisengage(EeveeRenderGate *gate, int maxPolls, unsigned int pollUs) {
+    if (!gate) return true;
+    // Dekker half 2: publish engaged=false (seq_cst) BEFORE observing busy[i] across all outputs.
+    atomic_store_explicit(&gate->engaged, false, memory_order_seq_cst);
+    bool allIdle = true;
+    for (int i = 0; i < kEeveeMaxOutputs; i++) {
+        if (!EeveeRenderGateWaitOutput(gate, i, maxPolls, pollUs)) allIdle = false;
+    }
+    return allIdle;
+}
+
+bool EeveeRenderGateTrySwitchMusic(EeveeRenderGate *gate, int nextIndex, int maxPolls, unsigned int pollUs) {
+    if (!gate) return false;
+    int cur = atomic_load_explicit(&gate->musicIndex, memory_order_acquire);
+    if (cur == nextIndex) return true;
+    if (!EeveeRenderGateDisengage(gate, maxPolls, pollUs)) {
+        // Quiesce timed out: DO NOT switch musicIndex while a callback may still be reading the previous owner!
+        return false;
+    }
+    atomic_store_explicit(&gate->musicIndex, nextIndex, memory_order_seq_cst);
+    return true;
+}
+
+bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return false;
+    // Returns true only on the first request so callers never schedule duplicate disposes.
+    return !atomic_exchange_explicit(&gate->pendingDispose[outputIndex], true, memory_order_acq_rel);
+}
+
+bool EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return false;
+    if (!atomic_load_explicit(&gate->pendingDispose[outputIndex], memory_order_acquire)) return false;
+    bool isMusic = (atomic_load_explicit(&gate->musicIndex, memory_order_acquire) == outputIndex);
+    bool idle = isMusic ? EeveeRenderGateDisengage(gate, maxPolls, pollUs)
+                        : EeveeRenderGateWaitOutput(gate, outputIndex, maxPolls, pollUs);
+    if (!idle) return false;
+    if (isMusic) atomic_store_explicit(&gate->musicIndex, -1, memory_order_seq_cst);
+    // Atomically consume pendingDispose token so the caller invokes the underlying dispose EXACTLY ONCE.
+    return atomic_exchange_explicit(&gate->pendingDispose[outputIndex], false, memory_order_acq_rel);
 }

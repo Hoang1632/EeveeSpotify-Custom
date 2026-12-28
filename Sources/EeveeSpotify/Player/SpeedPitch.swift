@@ -17,6 +17,7 @@ enum SpeedPitch {
     static let speedRange: ClosedRange<Double> = 0.5...2
     static let speedStep = 0.05
     static let pitchRange: ClosedRange<Double> = -12...12
+    static let pitchStep = 0.5
     // a typed value can go past the sliders, as far as the engine goes (EeveeSpeedPitch.h).
     static let typedSpeedRange: ClosedRange<Double> = 0.25...4
     static let typedPitchRange: ClosedRange<Double> = -24...24
@@ -25,26 +26,57 @@ enum SpeedPitch {
 
     static var speedAvailable: Bool { installed && EeveeSpeedPitchSpeedAvailable() }
     static var pitchAvailable: Bool { installed && EeveeSpeedPitchPitchAvailable() }
+    static var pitchFollowsSpeed: Bool { installed ? EeveeSpeedPitchPitchFollowsSpeed() : UserDefaults.speedPitchOptions.pitchFollowsSpeed }
+    static var applyState: EeveeSpeedPitchApplyState { installed ? EeveeSpeedPitchState() : .applied }
+    static var lastError: OSStatus { installed ? EeveeSpeedPitchLastError() : 0 }
+    static var outputGeneration: UInt64 { installed ? EeveeSpeedPitchOutputGeneration() : 0 }
 
     static var speed: Double {
         get { installed ? ValuePrompt.hundredths(EeveeSpeedPitchSpeed()) : 1 }
-        set { if installed { EeveeSpeedPitchSetSpeed(ValuePrompt.hundredths(newValue)) } }
+        set { _ = setSpeed(newValue) }
     }
 
     static var semitones: Double {
         get { installed ? ValuePrompt.hundredths(Double(EeveeSpeedPitchSemitones())) : 0 }
-        set { if installed { EeveeSpeedPitchSetSemitones(Float(ValuePrompt.hundredths(newValue))) } }
+        set { _ = setSemitones(newValue) }
     }
 
-    // stored with the options; this only hands it to the engine.
-    static func applyPitchFollowsSpeed(_ follows: Bool) {
-        guard installed, EeveeSpeedPitchPitchFollowsSpeed() != follows else { return }
-        EeveeSpeedPitchSetPitchFollowsSpeed(follows)
+    // Transactional setters returning actual AudioUnit OSStatus (0 == noErr).
+    // On non-zero OSStatus, the engine has rolled back to the last confirmed applied value.
+    @discardableResult
+    static func setSpeed(_ value: Double) -> OSStatus {
+        guard installed else { return -10867 }
+        return EeveeSpeedPitchSetSpeed(ValuePrompt.hundredths(value))
     }
 
-    // to the slider's step, exactly 1 at normal so the engine can take itself out.
+    @discardableResult
+    static func setSemitones(_ value: Double) -> OSStatus {
+        guard installed else { return -10867 }
+        return EeveeSpeedPitchSetSemitones(Float(ValuePrompt.hundredths(value)))
+    }
+
+    // stored with the options; this hands it to the engine and returns OSStatus.
+    @discardableResult
+    static func applyPitchFollowsSpeed(_ follows: Bool) -> OSStatus {
+        guard installed else { return -10867 }
+        guard EeveeSpeedPitchPitchFollowsSpeed() != follows else { return 0 }
+        return EeveeSpeedPitchSetPitchFollowsSpeed(follows)
+    }
+
+    // to the speed slider's step, exactly 1 at normal so the engine can take itself out.
     static func snapped(_ value: Double) -> Double {
         ValuePrompt.hundredths((value / speedStep).rounded() * speedStep)
+    }
+
+    // to the pitch slider's 0.5-semitone step (typed entry still allows 0.01 st precision).
+    static func snappedPitch(_ value: Double) -> Double {
+        ValuePrompt.hundredths((value / pitchStep).rounded() * pitchStep)
+    }
+
+    // exact musical semitone shift of resampling at `speed` (Double precision: 12 * log2(speed)).
+    static func equivalentSemitones(forSpeed speed: Double) -> Double {
+        guard speed > 0 else { return 0 }
+        return ValuePrompt.hundredths(12.0 * log2(speed))
     }
 
     static func activate() {

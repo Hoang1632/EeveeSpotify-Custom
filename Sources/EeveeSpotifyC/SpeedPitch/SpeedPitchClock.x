@@ -146,7 +146,10 @@ static EeveeSpeedPitchObserver *sg_observer;
     sg_correcting = NO;
     sg_spotifyPosition = position;
     if (position < 0) return position;
+    // Read sg_clock state strictly under sg_clockLock (never unlocked across threads; release before Obj-C calls).
+    os_unfair_lock_lock(&sg_clockLock);
     BOOL counting = sg_clock.on || sg_clock.armed;
+    os_unfair_lock_unlock(&sg_clockLock);
     NSString *track = counting ? trackOf(self) : nil;
     double played = SpeedPitchEnginePlayedSeconds();
     // 0 when not asked: another thread may have started the clock since `counting` was read.
@@ -155,6 +158,7 @@ static EeveeSpeedPitchObserver *sg_observer;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(), stamp = self.timestamp.timeIntervalSinceReferenceDate;
     double speed = self.isPaused ? 0 : self.playbackSpeed, asOf = position - (now - stamp) * speed;
     os_unfair_lock_lock(&sg_clockLock);
+    // If another thread started/armed the clock between the lock-free Obj-C calls above, fetch track/native next call cleanly.
     BOOL seeked = NO;
     if (stamp > sg_lastReport.stamp) {
         if (sg_lastReport.stamp > sg_speedChangedAt) seeked = fabs(asOf - (sg_lastReport.asOf + (stamp - sg_lastReport.stamp) * sg_lastReport.speed)) > kSeekGap;
@@ -290,5 +294,15 @@ void SpeedPitchClockSpeedWillChange(float from, float to) {
         }
     }
     if (to != from) sg_speedChangedAt = CFAbsoluteTimeGetCurrent();
+    os_unfair_lock_unlock(&sg_clockLock);
+}
+
+void SpeedPitchClockRevert(float confirmedSpeed) {
+    os_unfair_lock_lock(&sg_clockLock);
+    if (confirmedSpeed == 1.0f) {
+        sg_clock = (typeof(sg_clock)){0};
+        sg_clockTrack = nil;
+    }
+    sg_speedChangedAt = CFAbsoluteTimeGetCurrent();
     os_unfair_lock_unlock(&sg_clockLock);
 }

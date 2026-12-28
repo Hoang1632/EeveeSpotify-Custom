@@ -1,35 +1,52 @@
 #import "TimePitch.h"
+#import <math.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 // in place mode's FIFO: a power of two with room for a few of the largest buffers.
 enum { kFifoFrames = 16384 };
+// short post-reset Hann fade-in (4 ms) to prevent hard click when re-engaging after seek/switch.
+static const double kResetFadeInSeconds = 0.004;
 
 struct EeveeTimePitch {
     AudioUnit unit;
     AudioUnit vari;                   // pull mode only: Varispeed, NULL in place
     atomic_bool follows;
-    _Atomic float rate, semitones;
+    _Atomic float rate, semitones;    // strictly confirmed applied AudioUnit values
     atomic_bool resampling;           // which unit renders; changed only by EeveeTimePitchReset
+    atomic_bool failed;               // set if parameter rollback or AudioUnitReset fails
     double sampleRate;
     UInt32 channels;
+    UInt32 formatFlags;
     EeveeTimePitchSource source;
     void *context;
     float *fifo[kEeveeTimePitchMaxChannels];
     uint64_t written, read;           // render thread only
-    Float64 sampleTime;
+    Float64 sampleTime;               // render thread only; increments ONLY when AudioUnitRender == noErr
+    uint32_t fadeInPos, fadeInLen;    // render thread only; armed by EeveeTimePitchReset
     struct {
         AudioBufferList list;
         AudioBuffer more[kEeveeTimePitchMaxChannels - 1];
     } output;
     float *outputData[kEeveeTimePitchMaxChannels];
+    bool peakLockingKnown;
+    float peakLocking;
+    bool overlapKnown;
+    float overlap;
     atomic_uint underruns, failures, largestPull;
     atomic_uint_fast64_t consumed;
 };
 
 static OSStatus input(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                       UInt32 frames, AudioBufferList *data) {
+    (void)flags;
+    (void)timestamp;
+    (void)bus;
     EeveeTimePitch *unit = refCon;
     if (frames > atomic_load_explicit(&unit->largestPull, memory_order_relaxed)) {
         atomic_store_explicit(&unit->largestPull, frames, memory_order_relaxed);
@@ -51,6 +68,36 @@ static OSStatus input(void *refCon, AudioUnitRenderActionFlags *flags, const Aud
     return noErr;
 }
 
+// Queries kAudioUnitProperty_ParameterInfo dynamically before tuning optional AUNewTimePitch quality parameters,
+// clamps to the platform's reported [minValue, maxValue], sets only if writable, and reads back the actual value.
+static bool configureQualityParam(AudioUnit au, AudioUnitParameterID paramID, float desired, float *outActual) {
+    AudioUnitParameterInfo info = {0};
+    UInt32 size = sizeof info;
+    if (AudioUnitGetProperty(au, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, paramID, &info, &size) != noErr) {
+        return false;
+    }
+    if (!(info.flags & kAudioUnitParameterFlag_IsWritable)) {
+        AudioUnitParameterValue cur = 0;
+        if (AudioUnitGetParameter(au, paramID, kAudioUnitScope_Global, 0, &cur) == noErr) {
+            if (outActual) *outActual = cur;
+            return true;
+        }
+        return false;
+    }
+    float lo = fminf(info.minValue, info.maxValue);
+    float hi = fmaxf(info.minValue, info.maxValue);
+    float clamped = fmaxf(lo, fminf(hi, desired));
+    if (AudioUnitSetParameter(au, paramID, kAudioUnitScope_Global, 0, clamped, 0) != noErr) {
+        return false;
+    }
+    AudioUnitParameterValue actual = clamped;
+    if (AudioUnitGetParameter(au, paramID, kAudioUnitScope_Global, 0, &actual) != noErr) {
+        return false;
+    }
+    if (outActual) *outActual = actual;
+    return true;
+}
+
 // a new Apple converter of `subType` in `format`, pulling input(); NULL on failure.
 static AudioUnit makeUnit(OSType subType, const AudioStreamBasicDescription *format, EeveeTimePitch *owner) {
     AudioComponentDescription description = {kAudioUnitType_FormatConverter, subType, kAudioUnitManufacturer_Apple, 0, 0};
@@ -64,20 +111,53 @@ static AudioUnit makeUnit(OSType subType, const AudioStreamBasicDescription *for
     if (!status) status = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, sizeof maxFrames);
     if (!status) status = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, sizeof callback);
     if (!status) status = AudioUnitInitialize(unit);
-    if (!status) return unit;
+    if (!status) {
+        if (subType == kAudioUnitSubType_NewTimePitch) {
+            // Enable peak locking (1.0) for drum transient sharpness and moderate overlap (8.0) for vocal clarity,
+            // queried dynamically from ParameterInfo and confirmed via readback.
+            owner->peakLockingKnown = configureQualityParam(unit, kNewTimePitchParam_EnablePeakLocking, 1.0f, &owner->peakLocking);
+            owner->overlapKnown = configureQualityParam(unit, kNewTimePitchParam_Overlap, 8.0f, &owner->overlap);
+        }
+        return unit;
+    }
     AudioComponentInstanceDispose(unit);
     return NULL;
 }
 
-EeveeTimePitch *EeveeTimePitchCreate(double sampleRate, UInt32 channels, EeveeTimePitchSource source, void *context) {
-    if (sampleRate <= 0 || channels < 1 || channels > kEeveeTimePitchMaxChannels) return NULL;
+void EeveeTimePitchDispose(EeveeTimePitch *unit) {
+    if (!unit) return;
+    if (unit->unit) {
+        AudioUnitUninitialize(unit->unit);
+        AudioComponentInstanceDispose(unit->unit);
+        unit->unit = NULL;
+    }
+    if (unit->vari) {
+        AudioUnitUninitialize(unit->vari);
+        AudioComponentInstanceDispose(unit->vari);
+        unit->vari = NULL;
+    }
+    for (UInt32 c = 0; c < (UInt32)kEeveeTimePitchMaxChannels; c++) {
+        free(unit->fifo[c]);
+        unit->fifo[c] = NULL;
+        free(unit->outputData[c]);
+        unit->outputData[c] = NULL;
+    }
+    free(unit);
+}
+
+EeveeTimePitch *EeveeTimePitchCreate(double sampleRate, UInt32 channels, UInt32 formatFlags,
+                                     EeveeTimePitchSource source, void *context) {
+    if (!isfinite(sampleRate) || sampleRate <= 0 || channels < 1 || channels > (UInt32)kEeveeTimePitchMaxChannels) return NULL;
     EeveeTimePitch *unit = calloc(1, sizeof *unit);
     if (!unit) return NULL;
     unit->sampleRate = sampleRate;
     unit->channels = channels;
+    unit->formatFlags = formatFlags;
     unit->source = source;
     unit->context = context;
-    atomic_store(&unit->rate, 1);
+    atomic_store(&unit->rate, 1.0f);
+    atomic_store(&unit->semitones, 0.0f);
+    atomic_store(&unit->failed, false);
     AudioStreamBasicDescription format = {
         .mSampleRate = sampleRate, .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
@@ -86,79 +166,159 @@ EeveeTimePitch *EeveeTimePitchCreate(double sampleRate, UInt32 channels, EeveeTi
     };
     unit->unit = makeUnit(kAudioUnitSubType_NewTimePitch, &format, unit);
     if (!unit->unit) {
-        free(unit);
+        EeveeTimePitchDispose(unit);
         return NULL;
     }
     // Varispeed pulls the same source; resampling moves speed and pitch together.
     if (source) unit->vari = makeUnit(kAudioUnitSubType_Varispeed, &format, unit);
     unit->output.list.mNumberBuffers = channels;
     for (UInt32 c = 0; c < channels; c++) {
-        if (!source) unit->fifo[c] = calloc(kFifoFrames, sizeof(float));
+        if (!source) {
+            unit->fifo[c] = calloc(kFifoFrames, sizeof(float));
+            if (!unit->fifo[c]) {
+                EeveeTimePitchDispose(unit);
+                return NULL;
+            }
+        }
         unit->outputData[c] = calloc(kEeveeTimePitchMaxFrames, sizeof(float));
+        if (!unit->outputData[c]) {
+            EeveeTimePitchDispose(unit);
+            return NULL;
+        }
     }
+    unit->fadeInLen = (uint32_t)fmax(1.0, round(kResetFadeInSeconds * sampleRate));
+    unit->fadeInPos = unit->fadeInLen;
     return unit;
 }
 
 double EeveeTimePitchSampleRate(const EeveeTimePitch *unit) {
-    return unit->sampleRate;
+    return unit ? unit->sampleRate : 0.0;
 }
 
 UInt32 EeveeTimePitchChannels(const EeveeTimePitch *unit) {
-    return unit->channels;
+    return unit ? unit->channels : 0;
+}
+
+UInt32 EeveeTimePitchFormatFlags(const EeveeTimePitch *unit) {
+    return unit ? unit->formatFlags : 0;
 }
 
 bool EeveeTimePitchCanResample(const EeveeTimePitch *unit) {
-    return unit->vari != NULL;
+    return unit && unit->vari != NULL;
 }
 
-void EeveeTimePitchSetRate(EeveeTimePitch *unit, float rate) {
-    AudioUnitSetParameter(unit->unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, rate, 0);
-    if (unit->vari) AudioUnitSetParameter(unit->vari, kVarispeedParam_PlaybackRate, kAudioUnitScope_Global, 0, rate, 0);
-    atomic_store(&unit->rate, rate);
+bool EeveeTimePitchIsFailed(const EeveeTimePitch *unit) {
+    return !unit || atomic_load_explicit(&unit->failed, memory_order_acquire);
+}
+
+float EeveeTimePitchAppliedRate(const EeveeTimePitch *unit) {
+    return unit ? atomic_load_explicit(&unit->rate, memory_order_acquire) : 1.0f;
+}
+
+float EeveeTimePitchAppliedSemitones(const EeveeTimePitch *unit) {
+    return unit ? atomic_load_explicit(&unit->semitones, memory_order_acquire) : 0.0f;
+}
+
+OSStatus EeveeTimePitchSetRate(EeveeTimePitch *unit, float rate) {
+    if (!unit || !isfinite(rate) || rate < 0.25f || rate > 4.0f) return kAudioUnitErr_InvalidParameter;
+    if (atomic_load_explicit(&unit->failed, memory_order_acquire)) return kAudioUnitErr_Uninitialized;
+    float prevRate = atomic_load_explicit(&unit->rate, memory_order_acquire);
+
+    OSStatus s1 = AudioUnitSetParameter(unit->unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, rate, 0);
+    if (s1 != noErr) return s1;
+
+    if (unit->vari) {
+        OSStatus s2 = AudioUnitSetParameter(unit->vari, kVarispeedParam_PlaybackRate, kAudioUnitScope_Global, 0, rate, 0);
+        if (s2 != noErr) {
+            // Partial failure rollback: restore AUNewTimePitch to prevRate so units never diverge.
+            OSStatus rb = AudioUnitSetParameter(unit->unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, prevRate, 0);
+            if (rb != noErr) {
+                atomic_store_explicit(&unit->failed, true, memory_order_release);
+            }
+            return s2;
+        }
+    }
+    atomic_store_explicit(&unit->rate, rate, memory_order_release);
+    return noErr;
 }
 
 void EeveeTimePitchSetFollows(EeveeTimePitch *unit, bool follows) {
-    atomic_store(&unit->follows, follows);
+    if (!unit) return;
+    atomic_store_explicit(&unit->follows, follows, memory_order_release);
 }
 
-void EeveeTimePitchSetSemitones(EeveeTimePitch *unit, float semitones) {
-    AudioUnitSetParameter(unit->unit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, semitones * 100, 0);
-    atomic_store(&unit->semitones, semitones);
+OSStatus EeveeTimePitchSetSemitones(EeveeTimePitch *unit, float semitones) {
+    if (!unit || !isfinite(semitones) || semitones < -24.0f || semitones > 24.0f) return kAudioUnitErr_InvalidParameter;
+    if (atomic_load_explicit(&unit->failed, memory_order_acquire)) return kAudioUnitErr_Uninitialized;
+    OSStatus status = AudioUnitSetParameter(unit->unit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, semitones * 100.0f, 0);
+    if (status != noErr) return status;
+    atomic_store_explicit(&unit->semitones, semitones, memory_order_release);
+    return noErr;
 }
 
 // Varispeed while following (at 1x too, so going back to normal never switches units); the time-pitch unit
-// for a stretch, and for pitch alone at normal speed.
+// for independent tempo/pitch stretch, and for pitch alone at normal speed.
 static bool wantsVarispeed(const EeveeTimePitch *unit) {
-    return unit->vari && atomic_load(&unit->follows)
-           && (atomic_load(&unit->rate) != 1 || atomic_load(&unit->semitones) == 0);
+    return unit && unit->vari && atomic_load_explicit(&unit->follows, memory_order_acquire)
+           && (atomic_load_explicit(&unit->rate, memory_order_acquire) != 1.0f
+               || atomic_load_explicit(&unit->semitones, memory_order_acquire) == 0.0f);
 }
 
 bool EeveeTimePitchSwitchPending(const EeveeTimePitch *unit) {
-    return wantsVarispeed(unit) != atomic_load(&unit->resampling);
+    return unit && (wantsVarispeed(unit) != atomic_load_explicit(&unit->resampling, memory_order_acquire));
 }
 
-void EeveeTimePitchReset(EeveeTimePitch *unit) {
-    AudioUnitReset(unit->unit, kAudioUnitScope_Global, 0);
-    if (unit->vari) AudioUnitReset(unit->vari, kAudioUnitScope_Global, 0);
+OSStatus EeveeTimePitchReset(EeveeTimePitch *unit) {
+    if (!unit) return kAudioUnitErr_InvalidParameter;
+    if (atomic_load_explicit(&unit->failed, memory_order_acquire)) return kAudioUnitErr_Uninitialized;
+    OSStatus s1 = AudioUnitReset(unit->unit, kAudioUnitScope_Global, 0);
+    OSStatus s2 = unit->vari ? AudioUnitReset(unit->vari, kAudioUnitScope_Global, 0) : noErr;
+    for (UInt32 c = 0; c < unit->channels; c++) {
+        if (unit->fifo[c]) memset(unit->fifo[c], 0, kFifoFrames * sizeof(float));
+    }
     unit->written = unit->read = 0;
     unit->sampleTime = 0;
-    atomic_store(&unit->resampling, wantsVarispeed(unit));
+    unit->fadeInLen = (uint32_t)fmax(1.0, round(kResetFadeInSeconds * unit->sampleRate));
+    unit->fadeInPos = 0;
+    OSStatus status = (s1 != noErr) ? s1 : s2;
+    if (status != noErr) atomic_store_explicit(&unit->failed, true, memory_order_release);
+    atomic_store_explicit(&unit->resampling, wantsVarispeed(unit), memory_order_release);
+    return status;
+}
+
+static void applyPostResetFadeIn(EeveeTimePitch *unit, UInt32 frames, AudioBufferList *data) {
+    if (unit->fadeInPos >= unit->fadeInLen) return;
+    for (UInt32 i = 0; i < frames && unit->fadeInPos < unit->fadeInLen; i++) {
+        unit->fadeInPos++;
+        float g = (float)(0.5 * (1.0 - cos(M_PI * (double)unit->fadeInPos / (double)unit->fadeInLen)));
+        for (UInt32 b = 0; b < data->mNumberBuffers && b < unit->channels; b++) {
+            float *buf = data->mBuffers[b].mData;
+            if (buf) buf[i] *= g;
+        }
+    }
 }
 
 OSStatus EeveeTimePitchRender(EeveeTimePitch *unit, UInt32 frames, AudioBufferList *data) {
-    if (!frames || frames > kEeveeTimePitchMaxFrames) return kAudioUnitErr_TooManyFramesToProcess;
+    if (!unit || atomic_load_explicit(&unit->failed, memory_order_acquire)) return kAudioUnitErr_Uninitialized;
+    if (!frames || frames > (UInt32)kEeveeTimePitchMaxFrames) return kAudioUnitErr_TooManyFramesToProcess;
     AudioTimeStamp timestamp = {.mSampleTime = unit->sampleTime, .mFlags = kAudioTimeStampSampleTimeValid};
     AudioUnitRenderActionFlags flags = 0;
-    OSStatus status = AudioUnitRender(atomic_load(&unit->resampling) ? unit->vari : unit->unit, &flags, &timestamp, 0, frames, data);
-    unit->sampleTime += frames;
-    if (status != noErr) atomic_fetch_add_explicit(&unit->failures, 1, memory_order_relaxed);
+    AudioUnit target = atomic_load_explicit(&unit->resampling, memory_order_acquire) ? unit->vari : unit->unit;
+    OSStatus status = AudioUnitRender(target, &flags, &timestamp, 0, frames, data);
+    if (status == noErr) {
+        unit->sampleTime += frames;
+        applyPostResetFadeIn(unit, frames, data);
+    } else {
+        atomic_fetch_add_explicit(&unit->failures, 1, memory_order_relaxed);
+    }
     return status;
 }
 
 bool EeveeTimePitchProcess(EeveeTimePitch *unit, float *const *channels, UInt32 frames) {
-    if (unit->source || !frames || frames > kEeveeTimePitchMaxFrames) return false;
+    if (!unit || unit->source || !frames || frames > (UInt32)kEeveeTimePitchMaxFrames) return false;
+    if (atomic_load_explicit(&unit->failed, memory_order_acquire)) return false;
     // a FIFO about to overflow (the unit stopped pulling) starts over instead of wrapping onto itself.
-    if (unit->written - unit->read + frames > kFifoFrames) {
+    if (unit->written - unit->read + frames > (uint64_t)kFifoFrames) {
         unit->written = unit->read = 0;
         atomic_fetch_add_explicit(&unit->failures, 1, memory_order_relaxed);
         return false;
@@ -178,6 +338,15 @@ bool EeveeTimePitchProcess(EeveeTimePitch *unit, float *const *channels, UInt32 
 }
 
 EeveeTimePitchStats EeveeTimePitchReadStats(EeveeTimePitch *unit) {
-    return (EeveeTimePitchStats){atomic_load(&unit->underruns), atomic_load(&unit->failures), atomic_load(&unit->largestPull),
-                                 atomic_load(&unit->consumed) / unit->sampleRate};
+    if (!unit) return (EeveeTimePitchStats){0};
+    return (EeveeTimePitchStats){
+        atomic_load_explicit(&unit->underruns, memory_order_relaxed),
+        atomic_load_explicit(&unit->failures, memory_order_relaxed),
+        atomic_load_explicit(&unit->largestPull, memory_order_relaxed),
+        unit->sampleRate > 0 ? (double)atomic_load_explicit(&unit->consumed, memory_order_relaxed) / unit->sampleRate : 0.0,
+        unit->peakLockingKnown,
+        unit->peakLocking,
+        unit->overlapKnown,
+        unit->overlap,
+    };
 }

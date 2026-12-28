@@ -14,7 +14,7 @@ final class SpeedPitchMenuView: UIView {
     private static var isOpen = false
 
     static func height() -> CGFloat {
-        rowHeight + (isOpen ? 2 * sliderHeight + switchHeight + panelBottom : 0)
+        rowHeight + (isOpen ? 2 * sliderHeight + switchHeight + statusHeight + panelBottom : 0)
     }
 
     // the face and size of Spotify's own rows in this menu, so the row follows the iOS text size as they do.
@@ -30,6 +30,8 @@ final class SpeedPitchMenuView: UIView {
     private static var labelHeight: CGFloat { max(24, ceil(panelFont.lineHeight) + 4) }
     private static var sliderHeight: CGFloat { labelHeight + 48 }
     private static var switchHeight: CGFloat { max(44, ceil(panelFont.lineHeight) + 20) }
+    private static var statusHeight: CGFloat { max(20, ceil(statusFont.lineHeight) + 6) }
+    private static var statusFont: UIFont { rowFont.withSize(max(11, rowFont.pointSize - 4)) }
 
     weak var table: UITableView?
     var inFooter = false
@@ -45,13 +47,17 @@ final class SpeedPitchMenuView: UIView {
     private let followsName = UILabel()
     private lazy var speedValue = valueButton(#selector(resetSpeed))
     private lazy var pitchValue = valueButton(#selector(resetPitch))
+    private lazy var pitchDownButton = stepButton("minus", action: #selector(nudgePitchDown), label: "speed_pitch_step_down".localized)
+    private lazy var pitchUpButton = stepButton("plus", action: #selector(nudgePitchUp), label: "speed_pitch_step_up".localized)
     private lazy var speedSlider = slider(range: SpeedPitch.speedRange, normal: 1, low: "tortoise.fill", high: "hare.fill")
     private lazy var pitchSlider = slider(range: SpeedPitch.pitchRange, normal: 0, low: "arrow.down", high: "arrow.up")
     private let follows = UISwitch()
+    private let statusLabel = UILabel()
     private let feedback = UISelectionFeedbackGenerator()
 
     private var shownSpeed = 1.0
     private var shownPitch = 0.0
+    private var lastApplyError: OSStatus = 0
     private var speedSentAt: CFTimeInterval = 0
     private var speedPending = false
 
@@ -93,7 +99,10 @@ final class SpeedPitchMenuView: UIView {
         pitchSlider.accessibilityLabel = "speed_pitch_pitch".localized
         follows.accessibilityLabel = "speed_pitch_follows".localized
         follows.addTarget(self, action: #selector(followsChanged), for: .valueChanged)
-        for view in [speedName, speedValue, speedSlider, pitchName, pitchValue, pitchSlider, followsName, follows] as [UIView] {
+        Self.style(statusLabel, color: Self.secondary)
+        statusLabel.numberOfLines = 1
+        statusLabel.lineBreakMode = .byTruncatingTail
+        for view in [speedName, speedValue, speedSlider, pitchName, pitchDownButton, pitchValue, pitchUpButton, pitchSlider, followsName, follows, statusLabel] as [UIView] {
             panel.addSubview(view)
         }
 
@@ -118,19 +127,41 @@ final class SpeedPitchMenuView: UIView {
         let summaryX = title.frame.maxX + Self.gap
         summary.frame = CGRect(x: summaryX, y: 0, width: max(0, chevron.frame.minX - Self.gap - summaryX), height: rowHeight)
 
-        panel.frame = CGRect(x: 0, y: rowHeight, width: width, height: 2 * Self.sliderHeight + Self.switchHeight + Self.panelBottom)
+        panel.frame = CGRect(x: 0, y: rowHeight, width: width, height: 2 * Self.sliderHeight + Self.switchHeight + Self.statusHeight + Self.panelBottom)
         var y: CGFloat = 0
-        for (name, value, slider) in [(speedName, speedValue, speedSlider), (pitchName, pitchValue, pitchSlider)] {
-            name.frame = CGRect(x: margin, y: y + 4, width: width / 2 - margin, height: labelHeight)
-            value.frame = CGRect(x: width / 2, y: y + 4, width: width / 2 - margin, height: labelHeight)
-            slider.frame = CGRect(x: margin, y: y + labelHeight + 6, width: width - 2 * margin, height: 36)
-            slider.layoutIfNeeded()
-            Self.placeTick(on: slider)
-            y += Self.sliderHeight
-        }
+
+        // Speed row
+        speedName.frame = CGRect(x: margin, y: y + 4, width: width / 2 - margin, height: labelHeight)
+        speedValue.frame = CGRect(x: width / 2, y: y + 4, width: width / 2 - margin, height: labelHeight)
+        speedSlider.frame = CGRect(x: margin, y: y + labelHeight + 6, width: width - 2 * margin, height: 36)
+        speedSlider.layoutIfNeeded()
+        Self.placeTick(on: speedSlider)
+        y += Self.sliderHeight
+
+        // Pitch row with ±0.5 st fine-step buttons beside pitchValue
+        let stepSize: CGFloat = max(26, labelHeight)
+        let stepGap: CGFloat = 6
+        let pitchNameWidth = min(pitchName.sizeThatFits(CGSize(width: width * 0.35, height: labelHeight)).width, width * 0.35)
+        pitchName.frame = CGRect(x: margin, y: y + 4, width: pitchNameWidth, height: labelHeight)
+        let upX = width - margin - stepSize
+        pitchUpButton.frame = CGRect(x: upX, y: y + 4 + (labelHeight - stepSize) / 2, width: stepSize, height: stepSize)
+        pitchUpButton.layer.cornerRadius = stepSize / 2
+        let valueTextWidth = max(44, min(pitchValue.sizeThatFits(CGSize(width: width * 0.45, height: labelHeight)).width + 6,
+                                         upX - (margin + pitchNameWidth + stepSize + 3 * stepGap)))
+        let valueX = upX - stepGap - valueTextWidth
+        pitchValue.frame = CGRect(x: valueX, y: y + 4, width: valueTextWidth, height: labelHeight)
+        pitchDownButton.frame = CGRect(x: valueX - stepGap - stepSize, y: y + 4 + (labelHeight - stepSize) / 2, width: stepSize, height: stepSize)
+        pitchDownButton.layer.cornerRadius = stepSize / 2
+        pitchSlider.frame = CGRect(x: margin, y: y + labelHeight + 6, width: width - 2 * margin, height: 36)
+        pitchSlider.layoutIfNeeded()
+        Self.placeTick(on: pitchSlider)
+        y += Self.sliderHeight
+
         let size = follows.sizeThatFits(.zero)
         follows.frame = CGRect(x: width - margin - size.width, y: y + (Self.switchHeight - size.height) / 2, width: size.width, height: size.height)
         followsName.frame = CGRect(x: margin, y: y, width: max(0, follows.frame.minX - margin - Self.gap), height: Self.switchHeight)
+        y += Self.switchHeight
+        statusLabel.frame = CGRect(x: margin, y: y, width: width - 2 * margin, height: Self.statusHeight)
     }
 
     // Spotify's rows changed size under it (their font, copied after this was made).
@@ -145,13 +176,16 @@ final class SpeedPitchMenuView: UIView {
     func refresh() {
         let speedAvailable = SpeedPitch.speedAvailable
         if !speedSlider.isTracking { shownSpeed = SpeedPitch.speed }
-        if !pitchSlider.isTracking { shownPitch = SpeedPitch.semitones }
+        if !pitchSlider.isTracking && SpeedPitch.applyState != .pending { shownPitch = SpeedPitch.semitones }
+        if SpeedPitch.applyState == .failed && SpeedPitch.lastError != 0 {
+            lastApplyError = SpeedPitch.lastError
+        }
         speedSlider.value = Float(shownSpeed)
         pitchSlider.value = Float(shownPitch)
         speedSlider.isEnabled = speedAvailable
         speedSlider.alpha = speedAvailable ? 1 : 0.4
         // following needs the engine in Spotify's chain, which the pitch-only fallback isn't.
-        follows.isOn = UserDefaults.speedPitchOptions.pitchFollowsSpeed
+        follows.isOn = SpeedPitch.pitchFollowsSpeed
         follows.isEnabled = speedAvailable
         follows.alpha = speedAvailable ? 1 : 0.4
         followsName.alpha = follows.alpha
@@ -163,25 +197,50 @@ final class SpeedPitchMenuView: UIView {
         // while pitch follows a speed off normal, the speed sets the pitch and the semitones aren't played.
         let following = speedAvailable && follows.isOn && shownSpeed != 1
         let pitch = following ? 0 : shownPitch
+        let followsSemitones = SpeedPitch.equivalentSemitones(forSpeed: shownSpeed)
+        let followsDisplay = "speed_pitch_follows_semitones".localizeWithFormat(Self.pitchText(followsSemitones))
         let unavailable = "speed_pitch_unavailable".localized
         // a speed set before the engine lost Spotify's output still shows, so a tap can put it back to 1x.
         let kept = !speedAvailable && shownSpeed != 1
         UIView.performWithoutAnimation {
             speedValue.setTitle(speedAvailable || kept ? Self.speedText(shownSpeed) : unavailable, for: .normal)
-            pitchValue.setTitle(!pitchAvailable ? unavailable : following ? "speed_pitch_follows_value".localized : Self.pitchText(pitch), for: .normal)
+            pitchValue.setTitle(!pitchAvailable ? unavailable : following ? followsDisplay : Self.pitchText(pitch), for: .normal)
             speedValue.layoutIfNeeded()
             pitchValue.layoutIfNeeded()
         }
         let pitchFree = pitchAvailable && !following
+        if following && !pitchSlider.isTracking {
+            let clamped = min(max(followsSemitones, SpeedPitch.pitchRange.lowerBound), SpeedPitch.pitchRange.upperBound)
+            pitchSlider.value = Float(clamped)
+        } else if !pitchSlider.isTracking {
+            pitchSlider.value = Float(min(max(shownPitch, SpeedPitch.pitchRange.lowerBound), SpeedPitch.pitchRange.upperBound))
+        }
         pitchSlider.isEnabled = pitchFree
         pitchSlider.alpha = pitchFree ? 1 : 0.4
+        let canStepDown = pitchFree && shownPitch > SpeedPitch.typedPitchRange.lowerBound
+        let canStepUp = pitchFree && shownPitch < SpeedPitch.typedPitchRange.upperBound
+        pitchDownButton.isEnabled = canStepDown
+        pitchDownButton.alpha = canStepDown ? 1 : 0.35
+        pitchUpButton.isEnabled = canStepUp
+        pitchUpButton.alpha = canStepUp ? 1 : 0.35
         // on at normal too, for holding.
         speedValue.isEnabled = speedAvailable || kept
         pitchValue.isEnabled = pitchFree
         speedValue.accessibilityHint = shownSpeed != 1 ? "speed_pitch_reset_hint".localized : nil
         pitchValue.accessibilityHint = pitch != 0 ? "speed_pitch_reset_hint".localized : nil
         speedSlider.accessibilityValue = speedAvailable ? Self.speedText(shownSpeed) : unavailable
-        pitchSlider.accessibilityValue = following ? "speed_pitch_follows_value".localized : Self.pitchText(pitch)
+        pitchSlider.accessibilityValue = following ? followsDisplay : Self.pitchText(pitch)
+
+        if lastApplyError != 0 {
+            statusLabel.text = "speed_pitch_apply_error".localizeWithFormat(Int32(lastApplyError))
+            statusLabel.textColor = Self.errorColor
+        } else if SpeedPitch.applyState == .pending {
+            statusLabel.text = "speed_pitch_pending".localized
+            statusLabel.textColor = Self.secondary
+        } else {
+            statusLabel.text = "speed_pitch_precision_hint".localized
+            statusLabel.textColor = Self.secondary
+        }
 
         var changed: [String] = []
         if shownSpeed != 1 { changed.append(Self.speedText(shownSpeed)) }
@@ -192,6 +251,7 @@ final class SpeedPitchMenuView: UIView {
         chevron.transform = Self.isOpen ? CGAffineTransform(rotationAngle: .pi) : .identity
         panel.alpha = Self.isOpen ? 1 : 0
         panel.accessibilityElementsHidden = !Self.isOpen
+        setNeedsLayout()
     }
 
     // MARK: - actions
@@ -254,42 +314,74 @@ final class SpeedPitchMenuView: UIView {
                 }
             }
         } else {
-            let pitch = Double(slider.value).rounded()
+            let pitch = SpeedPitch.snappedPitch(Double(slider.value))
             guard pitch != shownPitch else { return }
             if pitch == 0 || shownPitch == 0 { feedback.selectionChanged() }
-            shownPitch = pitch
-            SpeedPitch.semitones = pitch
+            let status = SpeedPitch.setSemitones(pitch)
+            if status == 0 {
+                lastApplyError = 0
+                shownPitch = pitch
+            } else {
+                lastApplyError = status
+                shownPitch = SpeedPitch.semitones
+                slider.value = Float(shownPitch)
+            }
         }
         showValues()
     }
 
     @objc private func sliderReleased(_ slider: UISlider) {
         if slider === speedSlider {
-            slider.value = Float(shownSpeed)
             if speedPending || SpeedPitch.speed != shownSpeed { sendSpeed() }
+            slider.value = Float(shownSpeed)
         } else {
-            slider.value = Float(shownPitch)
+            slider.value = Float(min(max(shownPitch, SpeedPitch.pitchRange.lowerBound), SpeedPitch.pitchRange.upperBound))
         }
     }
 
     private func sendSpeed() {
         speedPending = false
         speedSentAt = CACurrentMediaTime()
-        SpeedPitch.speed = shownSpeed
+        let status = SpeedPitch.setSpeed(shownSpeed)
+        if status == 0 {
+            lastApplyError = 0
+        } else {
+            lastApplyError = status
+            shownSpeed = SpeedPitch.speed
+            speedSlider.setValue(Float(shownSpeed), animated: true)
+            showValues()
+        }
     }
 
     private func setSpeed(_ speed: Double) {
         shownSpeed = speed
         sendSpeed()
-        speedSlider.setValue(Float(speed), animated: true)
+        speedSlider.setValue(Float(min(max(shownSpeed, SpeedPitch.speedRange.lowerBound), SpeedPitch.speedRange.upperBound)), animated: true)
         showValues()
     }
 
     private func setPitch(_ pitch: Double) {
-        shownPitch = pitch
-        SpeedPitch.semitones = pitch
-        pitchSlider.setValue(Float(pitch), animated: true)
+        let clamped = min(max(ValuePrompt.hundredths(pitch), SpeedPitch.typedPitchRange.lowerBound), SpeedPitch.typedPitchRange.upperBound)
+        let status = SpeedPitch.setSemitones(clamped)
+        if status == 0 {
+            lastApplyError = 0
+            shownPitch = clamped
+        } else {
+            lastApplyError = status
+            shownPitch = SpeedPitch.semitones
+        }
+        pitchSlider.setValue(Float(min(max(shownPitch, SpeedPitch.pitchRange.lowerBound), SpeedPitch.pitchRange.upperBound)), animated: true)
         showValues()
+    }
+
+    @objc private func nudgePitchDown() {
+        feedback.selectionChanged()
+        setPitch(shownPitch - SpeedPitch.pitchStep)
+    }
+
+    @objc private func nudgePitchUp() {
+        feedback.selectionChanged()
+        setPitch(shownPitch + SpeedPitch.pitchStep)
     }
 
     @objc private func resetSpeed() {
@@ -318,10 +410,29 @@ final class SpeedPitchMenuView: UIView {
     }
 
     @objc private func followsChanged() {
-        UserDefaults.speedPitchOptions.pitchFollowsSpeed = follows.isOn
-        SpeedPitch.applyPitchFollowsSpeed(follows.isOn)
+        let desired = follows.isOn
+        let status = SpeedPitch.applyPitchFollowsSpeed(desired)
+        if status == 0 {
+            lastApplyError = 0
+            UserDefaults.speedPitchOptions.pitchFollowsSpeed = desired
+        } else {
+            lastApplyError = status
+            let actual = SpeedPitch.pitchFollowsSpeed
+            UserDefaults.speedPitchOptions.pitchFollowsSpeed = actual
+            follows.setOn(actual, animated: true)
+        }
         feedback.selectionChanged()
         refresh()
+    }
+
+    private func stepButton(_ symbolName: String, action: Selector, label: String) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(Self.symbol(symbolName, size: 11, weight: .bold, color: Self.primary), for: .normal)
+        button.backgroundColor = UIColor(white: 1, alpha: 0.14)
+        button.layer.cornerRadius = 13
+        button.accessibilityLabel = label
+        button.addTarget(self, action: action, for: .touchUpInside)
+        return button
     }
 
     // MARK: - parts
@@ -390,6 +501,7 @@ final class SpeedPitchMenuView: UIView {
     // MARK: - look, drawn from its own measures so it fits Spotify's sheet in any eevee appearance
 
     private static let primary = UIColor.white
+    private static let errorColor = UIColor(red: 1.0, green: 0.45, blue: 0.42, alpha: 1.0)
 
     private static var secondary: UIColor {
         UIColor(white: 1, alpha: UIAccessibility.isDarkerSystemColorsEnabled ? 0.8 : 0.65)
@@ -399,6 +511,7 @@ final class SpeedPitchMenuView: UIView {
         let name = Self.panelFont
         title.font = Self.rowFont
         summary.font = Self.digits(name)
+        statusLabel.font = Self.statusFont
         for label in [speedName, pitchName, followsName] { label.font = name }
         for button in [speedValue, pitchValue] { button.titleLabel?.font = Self.digits(name) }
     }

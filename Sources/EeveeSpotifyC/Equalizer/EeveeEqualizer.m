@@ -89,6 +89,10 @@ double EeveeEqualizerSampleRate(void) {
     return sg_rate;
 }
 
+uint64_t EeveeEqualizerAcceptedGeneration(void) {
+    return EqualizerAcceptedGeneration();
+}
+
 uint64_t EeveeEqualizerAppliedGeneration(void) {
     return EqualizerAppliedGeneration();
 }

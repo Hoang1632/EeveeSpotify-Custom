@@ -22,7 +22,10 @@ double EeveeEqualizerFrequency(NSInteger band);
 // Current negotiated hardware sample rate in Hz (0 until Spotify's audio output starts).
 double EeveeEqualizerSampleRate(void);
 
-// Latest design generation actually adopted by the render thread.
+// Latest design generation accepted by the render thread (may still be transitioning).
+uint64_t EeveeEqualizerAcceptedGeneration(void);
+
+// Latest design generation fully applied by the render thread (monotonic, never rolls back).
 uint64_t EeveeEqualizerAppliedGeneration(void);
 
 // Signal a seek/skip/route discontinuity so the render thread drops stale audio rather than fading across it.

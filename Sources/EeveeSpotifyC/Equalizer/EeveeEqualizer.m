@@ -12,6 +12,7 @@ _Static_assert(EeveeEqualizerBandCount == kEqualizerBands && EeveeEqualizerMaxCo
 static const double kReportAfter = 3.0;
 
 static BOOL sg_on, sg_set, sg_preventClipping = YES;
+static BOOL sg_abReference = NO, sg_loudnessMatch = NO;
 static double sg_gains[kEqualizerBands];
 static double sg_manualPreamp;
 static double sg_correctionPreamp;
@@ -64,10 +65,12 @@ static void report(void) {
                       : sg_preventClipping ? [NSString stringWithFormat:@"true-peak limiter on, preamp %+.1f dB, peaks at +%.2f dB, trim %.2f dB",
                                               preamp, sg_peak, now.trim]
                                            : [NSString stringWithFormat:@"clip prevention off, preamp %+.1f dB, peaks at +%.2f dB", preamp, sg_peak];
-    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; state %@ (%@), gen %llu/%llu/%llu; since the last report %llu buffers run, "
+    EQLog(@"%@ %@, bands %@, correction %d filters (auto preamp %+.1f dB), %@; A/B=%@ match=%@ (%+.2f dB, %@); state %@ (%@), gen %llu/%llu/%llu; since the last report %llu buffers run, "
           @"%llu limited, %llu for another rate, %llu refused, %llu passed over, %llu cleared after a fault",
           sg_on ? @"on" : @"off", rate, [bands componentsJoinedByString:@" "], sg_correctionCount,
           sg_correctionCount > 0 ? sg_correctionPreamp : 0.0, level,
+          now.abReferenceActive ? @"A(ref)" : @"B(eq)",
+          sg_loudnessMatch ? @"on" : @"off", now.loudnessMatchDB, now.loudnessMatchLocked ? @"locked" : @"unlocked",
           protectionStateName(now.protectionState), now.transitionComplete ? @"steady" : @"transitioning",
           (unsigned long long)now.appliedGeneration, (unsigned long long)now.acceptedGeneration, (unsigned long long)sg_lastPublishedGen,
           now.run - last.run, now.limited - last.limited, now.otherRate - last.otherRate, now.refused - last.refused,
@@ -92,6 +95,8 @@ static uint64_t publish(void) {
     EqualizerDesignForPreamp(sg_rate, sg_on ? sg_gains : flat, preamp, sg_correction, sg_on ? sg_correctionCount : 0, &design);
     sg_peak = design.peak;
     design.limit = sg_on && sg_preventClipping && !design.flat;
+    design.abReference = sg_on && sg_abReference && !design.flat;
+    design.loudnessMatch = sg_on && sg_loudnessMatch && !design.flat;
     sg_lastPublishedGen = EqualizerPublish(&design);
     return sg_lastPublishedGen;
 }
@@ -120,6 +125,18 @@ EeveeEqualizerProtectionState EeveeEqualizerCurrentProtectionState(void) {
     return (EeveeEqualizerProtectionState)EqualizerCurrentProtectionState();
 }
 
+BOOL EeveeEqualizerIsABReferenceActive(void) {
+    return EqualizerIsABReferenceActive();
+}
+
+BOOL EeveeEqualizerIsLoudnessMatchLocked(void) {
+    return EqualizerIsLoudnessMatchLocked();
+}
+
+double EeveeEqualizerLoudnessMatchGainDB(void) {
+    return EqualizerLoudnessMatchGainDB();
+}
+
 void EeveeEqualizerNotifyDiscontinuity(void) {
     EqualizerNotifyDiscontinuity();
 }
@@ -141,9 +158,21 @@ uint64_t EeveeEqualizerSet(BOOL on, const double *gains, double preampDB, BOOL p
     }
     sg_set = YES;
     sg_on = on;
+    if (!on) sg_abReference = NO;
     sg_manualPreamp = nextPreamp;
     sg_preventClipping = preventClipping;
     memcpy(sg_gains, next, sizeof next);
+    return publish();
+}
+
+uint64_t EeveeEqualizerSetAB(BOOL abReference, BOOL loudnessMatch) {
+    abReference = !!abReference;
+    loudnessMatch = !!loudnessMatch;
+    if (abReference == sg_abReference && loudnessMatch == sg_loudnessMatch) {
+        return sg_lastPublishedGen;
+    }
+    sg_abReference = abReference;
+    sg_loudnessMatch = loudnessMatch;
     return publish();
 }
 

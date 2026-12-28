@@ -47,6 +47,9 @@ typedef struct {
     bool flat;                  // every slider 0, no correction, and preampDB == 0
     uint64_t generation;        // monotonic design generation assigned by EqualizerPublish
     uint64_t resetGeneration;   // monotonic discontinuity generation (seek/skip/route reset; never fade old audio)
+    // Gate 2: Latency-Aligned Protected A/B & Optional K-Weighted 3s Locked Loudness Matcher (both default false).
+    bool abReference;           // when true (and !flat), auditions dry Reference A latency-aligned inside Contract B
+    bool loudnessMatch;         // when true (and !flat), measures 3s BS.1770-4 K-weighted loudness & locks gain [-15,+3] dB
 } EqualizerDesign;
 
 // Truthful real-time protection status of the render engine's most recent buffer.
@@ -85,6 +88,12 @@ uint64_t EqualizerAppliedGeneration(void);
 bool EqualizerIsTransitionComplete(void);
 // truthful protection state of the render engine's most recent buffer.
 EqualizerProtectionState EqualizerCurrentProtectionState(void);
+// true iff engine is in Contract B and actively auditioning dry Reference A (latency-aligned, TP-protected).
+bool EqualizerIsABReferenceActive(void);
+// true iff the 3.0s K-weighted BS.1770-4 loudness matcher has locked a static match gain for the current EQ curve.
+bool EqualizerIsLoudnessMatchLocked(void);
+// currently applied K-weighted loudness match gain in dB (0.0 when loudnessMatch is off or in Bypass).
+double EqualizerLoudnessMatchGainDB(void);
 // total latency in samples of Contract B at `rate` (detector alignment + look-ahead), 0 if rate <= 0.
 uint32_t EqualizerActiveLatencyFrames(double rate);
 
@@ -110,6 +119,9 @@ typedef struct {
     uint64_t appliedGeneration;
     bool transitionComplete;
     EqualizerProtectionState protectionState;
+    double loudnessMatchDB;
+    bool loudnessMatchLocked;
+    bool abReferenceActive;
 } EqualizerStats;
 
 EqualizerStats EqualizerReadStats(void);

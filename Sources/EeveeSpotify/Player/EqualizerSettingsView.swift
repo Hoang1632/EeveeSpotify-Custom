@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // the equalizer's page, in Listening. it applies as it changes. the dots on the curve drag up and down, a double
@@ -8,10 +9,15 @@ struct EqualizerSettingsView: View {
     @State private var corrections = UserDefaults.headphoneCorrections
     @State private var output = Equalizer.output
     @State private var confirmingClipping = false
+    @State private var auditionReference = false
+    @State private var matchLocked = false
+    @State private var matchGainDB = 0.0
+    private let matchPollTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     private let feedback = UISelectionFeedbackGenerator()
 
     private var gains: [Double] { Equalizer.normalized(options.gains) }
     private var currentCorrection: HeadphoneCorrection? { output.flatMap { corrections[$0.id] } }
+    private var isFlatBypass: Bool { gains == Equalizer.flat && currentCorrection == nil && options.preamp == 0 }
 
     private struct Remembered: Identifiable {
         let id: String
@@ -58,6 +64,13 @@ struct EqualizerSettingsView: View {
         userPresets = UserDefaults.equalizerUserPresets
         corrections = UserDefaults.headphoneCorrections
         output = Equalizer.output
+        auditionReference = options.enabled && !isFlatBypass && Equalizer.isABReferenceActive
+        refreshMatchStatus()
+    }
+
+    private func refreshMatchStatus() {
+        matchLocked = Equalizer.isLoudnessMatchLocked
+        matchGainDB = Equalizer.loudnessMatchGainDB
     }
 
     var body: some View {
@@ -76,6 +89,31 @@ struct EqualizerSettingsView: View {
                     askPreamp()
                 }
                 SettingsToggle(title: "equalizer_prevent_clipping".localized, icon: "waveform", color: .orange, isOn: clipping)
+            }
+            .disabled(!options.enabled)
+
+            Section(header: Text("equalizer_ab_section".localized), footer: abFooter) {
+                Picker("equalizer_ab_section".localized, selection: $auditionReference) {
+                    Text("equalizer_ab_processed".localized).tag(false)
+                    Text("equalizer_ab_reference".localized).tag(true)
+                }
+                .pickerStyle(SegmentedPickerStyle())
+                .disabled(!options.enabled || isFlatBypass)
+
+                SettingsToggle(title: "equalizer_loudness_match".localized, icon: "gauge", color: Color(hex: "#30B0C7"), isOn: $options.loudnessMatch)
+                if options.enabled && options.loudnessMatch && !isFlatBypass {
+                    HStack {
+                        Text(matchLocked ? "equalizer_loudness_match_locked".localized : "equalizer_loudness_match_measuring".localized)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if matchLocked {
+                            Text("equalizer_db".localizeWithFormat(Equalizer.gainText(ValuePrompt.hundredths(matchGainDB))))
+                                .font(.footnote.monospacedDigit().weight(.semibold))
+                                .foregroundColor(.primary)
+                        }
+                    }
+                }
             }
             .disabled(!options.enabled)
 
@@ -143,13 +181,31 @@ struct EqualizerSettingsView: View {
         }
         .eeveeSettingsStyle()
         .onAppear(perform: refresh)
+        .onDisappear {
+            if auditionReference {
+                auditionReference = false
+                Equalizer.setAB(reference: false, loudnessMatch: options.loudnessMatch)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Equalizer.routeChanged)) { _ in
             output = Equalizer.output
             corrections = UserDefaults.headphoneCorrections
+            refreshMatchStatus()
+        }
+        .onReceive(matchPollTimer) { _ in
+            if options.enabled && options.loudnessMatch {
+                refreshMatchStatus()
+            }
         }
         .onChange(of: options) {
+            if !$0.enabled || isFlatBypass { auditionReference = false }
             UserDefaults.equalizerOptions = $0
-            Equalizer.apply($0)
+            Equalizer.apply($0, abReference: auditionReference)
+            refreshMatchStatus()
+        }
+        .onChange(of: auditionReference) { ref in
+            Equalizer.setAB(reference: options.enabled && !isFlatBypass && ref, loudnessMatch: options.loudnessMatch)
+            refreshMatchStatus()
         }
         .alert(isPresented: $confirmingClipping) {
             Alert(
@@ -193,6 +249,10 @@ struct EqualizerSettingsView: View {
         if !SpeedPitch.pitchAvailable {
             Text("equalizer_unavailable".localized)
         }
+    }
+
+    @ViewBuilder private var abFooter: some View {
+        Text("equalizer_ab_footer".localized)
     }
 
     @ViewBuilder private var headphonesFooter: some View {

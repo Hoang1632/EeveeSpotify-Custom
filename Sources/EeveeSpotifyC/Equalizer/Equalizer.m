@@ -280,6 +280,9 @@ static atomic_uint_fast64_t sg_discontinuityGen = 0;
 static atomic_bool sg_wanted = false;
 static atomic_bool sg_transitionComplete = true;
 static atomic_int sg_protectionState = EqualizerProtectionBypass;
+static atomic_bool sg_abRefActive = false;
+static atomic_bool sg_matchLocked = false;
+static _Atomic int32_t sg_matchCentibels = 0;
 
 static void advanceAtomicMax(atomic_uint_fast64_t *target, uint64_t value) {
     uint64_t cur = atomic_load_explicit(target, memory_order_relaxed);
@@ -319,6 +322,18 @@ bool EqualizerIsTransitionComplete(void) {
 
 EqualizerProtectionState EqualizerCurrentProtectionState(void) {
     return (EqualizerProtectionState)atomic_load_explicit(&sg_protectionState, memory_order_acquire);
+}
+
+bool EqualizerIsABReferenceActive(void) {
+    return atomic_load_explicit(&sg_abRefActive, memory_order_acquire);
+}
+
+bool EqualizerIsLoudnessMatchLocked(void) {
+    return atomic_load_explicit(&sg_matchLocked, memory_order_acquire);
+}
+
+double EqualizerLoudnessMatchGainDB(void) {
+    return atomic_load_explicit(&sg_matchCentibels, memory_order_relaxed) / 100.0;
 }
 
 /* === Hybrid True-Peak Detector: 4x48 Weighted IRLS + Modulated 6th-Order Exact Niemitalo Hilbert & Cliff Guard === */
@@ -381,9 +396,19 @@ static const double kXfadeNormalSeconds = 0.035;
 static const double kXfadeRapidSeconds = 0.020;
 static const double kVFadeHalfSeconds = 0.005;
 static const double kMismatchMuteSeconds = 0.004;
+static const double kABXfadeSeconds = 0.015;
+static const double kMatchRampSeconds = 0.035;
+static const double kMatchBlockSeconds = 0.100;
+static const double kMatchGateLUFS = -70.0;
+static const double kMatchMinDB = -15.0;
+static const double kMatchMaxDB = 3.0;
 static const double kSilenceDrainSeconds = 0.150;
 static const double kTailFloorAmp = 1e-6;        // -120 dBFS tail decay threshold
-enum { kStep = 32 };
+enum {
+    kStep = 32,
+    kMatchMaxBlocks = 30,                        // 30 * 100 ms = 3.0 s ITU-R BS.1770-4 short-term window
+    kMatchQuickLockBlocks = 5,                   // >= 0.5 s valid signal allows immediate lock on A/B press
+};
 
 static const double kLookahead = 0.004;
 static const double kRelease = 0.120;
@@ -498,6 +523,160 @@ static struct {
     double busy;
 } sg_limit;
 
+// Gate 2: Latency-Aligned Protected A/B & Optional K-Weighted ITU-R BS.1770-4 3.0s Locked Loudness Matcher.
+// Runs strictly BEFORE the final Hybrid True-Peak Limiter so A/B transitions and matched gain are 100% TP-protected
+// and measurement is decoupled from limiter gain reduction. Default OFF (loudnessMatch = false, abReference = false).
+static struct {
+    bool abTargetRef;
+    double abMix;                                   // 1.0 = Path B (EQ), 0.0 = Path A (Dry Reference)
+    bool abXfadeActive;
+    uint32_t abXfadePos, abXfadeLen;
+    double abXfadeFrom, abXfadeTo;
+
+    double rate;
+    EqualizerBiquad kw1, kw2;                       // rate-accurate BS.1770-4 K-weighting biquads
+    double kwRef1[kEqualizerMaxChannels][2];
+    double kwRef2[kEqualizerMaxChannels][2];
+    double kwEq1[kEqualizerMaxChannels][2];
+    double kwEq2[kEqualizerMaxChannels][2];
+    uint32_t blockLen, blockPos;
+    double blockRefSq, blockEqSq;
+    double ringRef[kMatchMaxBlocks];
+    double ringEq[kMatchMaxBlocks];
+    uint32_t ringIdx, validBlocks;
+
+    bool enabled;
+    bool locked;
+    double targetDB;
+    double gainLin;
+    bool rampActive;
+    uint32_t rampPos, rampLen;
+    double rampFrom, rampTo;
+} sg_ab = { .abMix = 1.0, .gainLin = 1.0 };
+
+static void designKWeighting(double rate) {
+    sg_ab.rate = rate;
+    if (rate <= 4000.0) {
+        sg_ab.kw1 = kPassThrough;
+        sg_ab.kw2 = kPassThrough;
+        sg_ab.blockLen = 1;
+        return;
+    }
+    // Stage 1: ITU-R BS.1770-4 pre-filter high-shelf (+4 dB around 1681.97 Hz) via exact bilinear transform.
+    const double f0_1 = 1681.974450955533;
+    const double g1 = 3.999843853973347;
+    const double q1 = 0.7071752369554196;
+    double K1 = tan(M_PI * f0_1 / rate);
+    double Vh = pow(10.0, g1 / 20.0);
+    double Vb = pow(Vh, 0.4996667741545416);
+    double a0_1 = 1.0 + K1 / q1 + K1 * K1;
+    sg_ab.kw1 = (EqualizerBiquad){
+        (Vh + Vb * K1 / q1 + K1 * K1) / a0_1,
+        2.0 * (K1 * K1 - Vh) / a0_1,
+        (Vh - Vb * K1 / q1 + K1 * K1) / a0_1,
+        2.0 * (K1 * K1 - 1.0) / a0_1,
+        (1.0 - K1 / q1 + K1 * K1) / a0_1,
+    };
+
+    // Stage 2: ITU-R BS.1770-4 RLB high-pass (38.14 Hz) via exact bilinear transform.
+    const double f0_2 = 38.13547087602444;
+    const double q2 = 0.5003270373238773;
+    double K2 = tan(M_PI * f0_2 / rate);
+    double a0_2 = 1.0 + K2 / q2 + K2 * K2;
+    sg_ab.kw2 = (EqualizerBiquad){
+        1.0 / a0_2,
+        -2.0 / a0_2,
+        1.0 / a0_2,
+        2.0 * (K2 * K2 - 1.0) / a0_2,
+        (1.0 - K2 / q2 + K2 * K2) / a0_2,
+    };
+    sg_ab.blockLen = (uint32_t)fmax(1.0, round(kMatchBlockSeconds * rate));
+}
+
+static void clearKWeightStates(void) {
+    memset(sg_ab.kwRef1, 0, sizeof sg_ab.kwRef1);
+    memset(sg_ab.kwRef2, 0, sizeof sg_ab.kwRef2);
+    memset(sg_ab.kwEq1, 0, sizeof sg_ab.kwEq1);
+    memset(sg_ab.kwEq2, 0, sizeof sg_ab.kwEq2);
+}
+
+static void clearMatchAccumulators(void) {
+    clearKWeightStates();
+    sg_ab.blockPos = 0;
+    sg_ab.blockRefSq = 0.0;
+    sg_ab.blockEqSq = 0.0;
+    memset(sg_ab.ringRef, 0, sizeof sg_ab.ringRef);
+    memset(sg_ab.ringEq, 0, sizeof sg_ab.ringEq);
+    sg_ab.ringIdx = 0;
+    sg_ab.validBlocks = 0;
+    sg_ab.locked = false;
+}
+
+static void startABXfade(bool toReference, double rate) {
+    double target = toReference ? 0.0 : 1.0;
+    sg_ab.abTargetRef = toReference;
+    if (!sg_ab.abXfadeActive && fabs(sg_ab.abMix - target) <= 1e-12) return;
+    sg_ab.abXfadeFrom = sg_ab.abMix;
+    sg_ab.abXfadeTo = target;
+    sg_ab.abXfadePos = 0;
+    sg_ab.abXfadeLen = (uint32_t)fmax(1.0, round(kABXfadeSeconds * rate));
+    sg_ab.abXfadeActive = true;
+}
+
+static void startMatchGainRamp(double targetDB, double rate) {
+    double clamped = isfinite(targetDB) ? fmax(kMatchMinDB, fmin(kMatchMaxDB, targetDB)) : 0.0;
+    double targetLin = pow(10.0, clamped / 20.0);
+    sg_ab.targetDB = clamped;
+    if (!sg_ab.rampActive && fabs(sg_ab.gainLin - targetLin) <= 1e-12) return;
+    sg_ab.rampFrom = sg_ab.gainLin;
+    sg_ab.rampTo = targetLin;
+    sg_ab.rampPos = 0;
+    sg_ab.rampLen = (uint32_t)fmax(1.0, round(kMatchRampSeconds * rate));
+    sg_ab.rampActive = true;
+}
+
+static void lockLoudnessMatchFromRing(double rate) {
+    if (sg_ab.validBlocks == 0) return;
+    double sumRef = 0.0, sumEq = 0.0;
+    uint32_t count = sg_ab.validBlocks < (uint32_t)kMatchMaxBlocks ? sg_ab.validBlocks : (uint32_t)kMatchMaxBlocks;
+    for (uint32_t i = 0; i < count; i++) {
+        sumRef += sg_ab.ringRef[i];
+        sumEq += sg_ab.ringEq[i];
+    }
+    double deltaDB = 10.0 * log10(fmax(sumRef, 1e-30) / fmax(sumEq, 1e-30));
+    sg_ab.locked = true;
+    startMatchGainRamp(deltaDB, rate);
+}
+
+static void invalidateLoudnessMatch(bool keepEnabled, double rate) {
+    clearMatchAccumulators();
+    if (rate > 0 && rate != sg_ab.rate) designKWeighting(rate);
+    sg_ab.enabled = keepEnabled;
+    startMatchGainRamp(0.0, rate > 0 ? rate : 48000.0);
+}
+
+static void resetABAndMatch(double rate, bool abReference, bool loudnessMatch, bool flat) {
+    if (rate > 0) designKWeighting(rate);
+    clearMatchAccumulators();
+    sg_ab.enabled = loudnessMatch && !flat;
+    sg_ab.targetDB = 0.0;
+    sg_ab.gainLin = 1.0;
+    sg_ab.rampActive = false;
+    sg_ab.rampPos = sg_ab.rampLen = 0;
+    sg_ab.rampFrom = sg_ab.rampTo = 1.0;
+    sg_ab.abTargetRef = abReference && !flat;
+    sg_ab.abMix = sg_ab.abTargetRef ? 0.0 : 1.0;
+    sg_ab.abXfadeActive = false;
+    sg_ab.abXfadePos = sg_ab.abXfadeLen = 0;
+    sg_ab.abXfadeFrom = sg_ab.abXfadeTo = sg_ab.abMix;
+}
+
+static bool eqCurveIdentical(const EqualizerDesign *a, const EqualizerDesign *b) {
+    if (a->count != b->count || a->rate != b->rate || a->flat != b->flat || a->limit != b->limit) return false;
+    if (fabs(a->preampDB - b->preampDB) > 1e-12) return false;
+    return memcmp(a->sections, b->sections, (size_t)a->count * sizeof(EqualizerBiquad)) == 0;
+}
+
 static bool take(EqualizerDesign *out) {
     if (!(atomic_load_explicit(&sg_shared, memory_order_acquire) & kFresh)) return false;
     sg_run.front = atomic_exchange_explicit(&sg_shared, sg_run.front, memory_order_acq_rel) & 3;
@@ -595,7 +774,7 @@ static void publishRuntimeState(void) {
                 break;
             case kModeActive:
             default:
-                if (sg_run.xfadeActive || sg_run.hasPending) {
+                if (sg_run.xfadeActive || sg_run.hasPending || sg_ab.abXfadeActive) {
                     bool lim = sg_run.cur.design.limit && (!sg_run.xfadeActive || sg_run.prev.design.limit);
                     pState = lim ? EqualizerProtectionTransitioningProtected : EqualizerProtectionUnprotected;
                     complete = false;
@@ -609,6 +788,11 @@ static void publishRuntimeState(void) {
     }
     atomic_store_explicit(&sg_protectionState, (int)pState, memory_order_release);
     atomic_store_explicit(&sg_transitionComplete, complete, memory_order_release);
+    bool activeB = sg_run.ready && sg_run.mode != kModeIdle && !sg_run.pipelineInvalidated;
+    atomic_store_explicit(&sg_abRefActive, activeB && sg_ab.abTargetRef, memory_order_release);
+    atomic_store_explicit(&sg_matchLocked, activeB && sg_ab.enabled && sg_ab.locked, memory_order_release);
+    double matchDB = activeB ? (20.0 * log10(fmax(sg_ab.gainLin, 1e-12))) : 0.0;
+    atomic_store_explicit(&sg_matchCentibels, (int32_t)lround(matchDB * 100.0), memory_order_relaxed);
 }
 
 static void enterIdleClean(void) {
@@ -625,6 +809,7 @@ static void enterIdleClean(void) {
     memset(sg_run.mismatchMuteStart, 0, sizeof sg_run.mismatchMuteStart);
     clearBankState(&sg_run.cur);
     clearBankState(&sg_run.prev);
+    resetABAndMatch(sg_run.rate, false, false, true);
     sg_limit.initialized = false;
     sg_limit.protectTailFrames = 0;
     sg_limit.trim = 0.0;
@@ -656,6 +841,7 @@ static void adoptDiscontinuity(const EqualizerDesign *design) {
         enterIdleClean();
         return;
     }
+    resetABAndMatch(design->rate, design->abReference, design->loudnessMatch, false);
     resetLimiter(design->rate, false);
     if (design->limit) sg_limit.protectTailFrames = EqualizerActiveLatencyFrames(design->rate);
     sg_run.mode = kModeResetFadeIn;
@@ -677,6 +863,11 @@ static void startDualCascadeXfade(const EqualizerDesign *target, bool rapid) {
     if (sg_limit.trim < -maxPeak) sg_limit.trim = -maxPeak;
     if (sg_run.cur.design.limit || sg_run.prev.design.limit) {
         sg_limit.protectTailFrames = EqualizerActiveLatencyFrames(target->rate);
+    }
+    // EQ curve changed: invalidate any previous loudness lock so the new curve re-measures cleanly.
+    invalidateLoudnessMatch(target->loudnessMatch && !target->flat, target->rate);
+    if (target->abReference != sg_ab.abTargetRef) {
+        startABXfade(target->abReference && !target->flat, target->rate);
     }
     publishRuntimeState();
 }
@@ -704,6 +895,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
             atomic_store_explicit(&sg_wanted, false, memory_order_release);
             return;
         }
+        resetABAndMatch(design->rate, design->abReference, design->loudnessMatch, false);
         resetLimiter(design->rate, false);
         if (design->limit) sg_limit.protectTailFrames = fullPrime;
         sg_run.mode = kModeEnterFadeOut;
@@ -810,6 +1002,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
         uint32_t contPos = reversedRampPos(sg_run.modePos, sg_run.modeLen);
         loadBank(&sg_run.cur, design);
         clearBankState(&sg_run.prev);
+        resetABAndMatch(design->rate, design->abReference, design->loudnessMatch, false);
         resetLimiter(design->rate, false);
         if (design->limit) sg_limit.protectTailFrames = fullPrime;
         sg_run.xfadeActive = false;
@@ -830,7 +1023,27 @@ static void adoptSmooth(const EqualizerDesign *design) {
     if ((sg_run.mode == kModeResetFadeIn && sg_run.primeRemaining > 0) || sg_run.mode == kModeEnterPrimeHold) {
         // Output is still 0.000 silence; adopt directly without creating unnecessary xfade.
         loadBank(&sg_run.cur, design);
+        resetABAndMatch(design->rate, design->abReference, design->loudnessMatch, false);
         if (design->limit) sg_limit.protectTailFrames = fullPrime;
+        publishRuntimeState();
+        return;
+    }
+
+    // Fast-path: ONLY A/B reference or loudness-match toggled (EQ sections, preamp, limit, flat identical!).
+    // Do NOT restart Dual-Cascade EQ banks or wipe an existing loudness lock!
+    if (!sg_run.xfadeActive && !sg_run.hasPending && eqCurveIdentical(&sg_run.cur.design, design)) {
+        sg_run.cur.design.generation = design->generation;
+        sg_run.cur.design.abReference = design->abReference;
+        sg_run.cur.design.loudnessMatch = design->loudnessMatch;
+        if (design->loudnessMatch != sg_ab.enabled) {
+            invalidateLoudnessMatch(design->loudnessMatch, design->rate);
+        }
+        if (design->abReference != sg_ab.abTargetRef) {
+            if (design->abReference && sg_ab.enabled && !sg_ab.locked && sg_ab.validBlocks >= (uint32_t)kMatchQuickLockBlocks) {
+                lockLoudnessMatchFromRing(design->rate);
+            }
+            startABXfade(design->abReference, design->rate);
+        }
         publishRuntimeState();
         return;
     }
@@ -839,6 +1052,7 @@ static void adoptSmooth(const EqualizerDesign *design) {
         // Coalesce: immutable value copy into pendingDesign without touching either active bank.
         sg_run.pendingDesign = *design;
         sg_run.hasPending = true;
+        if (design->abReference != sg_ab.abTargetRef) startABXfade(design->abReference, design->rate);
         publishRuntimeState();
     } else {
         startDualCascadeXfade(design, false);
@@ -934,6 +1148,92 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
     bool limiting = wantLimit || (sg_limit.protectTailFrames > 0);
     if (sg_run.xfadeActive) peakFloor = fmax(peakFloor, fmax(sg_run.prev.design.peak, sg_run.cur.design.peak));
     else peakFloor = fmax(peakFloor, sg_run.cur.design.peak);
+    if (sg_ab.targetDB > 0.0) peakFloor += sg_ab.targetDB;
+
+    double seconds = (double)count / rate;
+    double trimFrom = pow(10.0, sg_limit.trim / 20.0);
+    bool pureRefA = sg_ab.abTargetRef && !sg_ab.abXfadeActive;
+    if (wantLimit) {
+        if (!pureRefA) {
+            if (sg_limit.busy > kBusy) sg_limit.trim -= kTrimDown * seconds;
+            else if (sg_limit.busy < kIdle) sg_limit.trim += kTrimUp * seconds;
+            sg_limit.trim = fmax(-peakFloor, fmin(0.0, sg_limit.trim));
+        }
+    } else {
+        sg_limit.trim = fmin(0.0, sg_limit.trim + kTrimDown * 2.0 * seconds);
+        sg_limit.busy *= exp(-seconds / 0.1);
+    }
+    double trimTo = pow(10.0, sg_limit.trim / 20.0);
+
+    // 1.5. Gate 2: Pre-Limiter K-Weighted BS.1770-4 3.0s Locked Loudness Matcher + Latency-Aligned A/B Mix
+    // Runs strictly BEFORE the final Hybrid True-Peak Limiter so A/B crossfade and matched gain are 100% TP-protected.
+    // Auto-trim applies ONLY to Path B (EQ) so Reference (A) always plays at true 0.00 dB dry reference level.
+    // When `loudnessMatch == false && abReference == false` (default), mixOut[c][n] == eqOut[c][n] * trim bit-identically.
+    double mixOut[kEqualizerMaxChannels][kStep];
+    bool measureNow = sg_ab.enabled && !sg_ab.locked && !sg_run.xfadeActive && sg_run.mode == kModeActive;
+    for (uint32_t n = 0; n < count; n++) {
+        if (measureNow) {
+            for (uint32_t c = 0; c < channels; c++) {
+                double kr = stepBiquad(stepBiquad(inDry[c][n], &sg_ab.kw1, sg_ab.kwRef1[c]), &sg_ab.kw2, sg_ab.kwRef2[c]);
+                double ke = stepBiquad(stepBiquad(eqOut[c][n], &sg_ab.kw1, sg_ab.kwEq1[c]), &sg_ab.kw2, sg_ab.kwEq2[c]);
+                sg_ab.blockRefSq += kr * kr;
+                sg_ab.blockEqSq += ke * ke;
+            }
+            sg_ab.blockPos++;
+            if (sg_ab.blockPos >= sg_ab.blockLen) {
+                double invN = 1.0 / (double)sg_ab.blockLen;
+                double msRef = sg_ab.blockRefSq * invN;
+                double msEq = sg_ab.blockEqSq * invN;
+                sg_ab.blockPos = 0;
+                sg_ab.blockRefSq = 0.0;
+                sg_ab.blockEqSq = 0.0;
+                double lufsRef = -0.691 + 10.0 * log10(fmax(msRef, 1e-30));
+                double lufsEq = -0.691 + 10.0 * log10(fmax(msEq, 1e-30));
+                if (lufsRef >= kMatchGateLUFS && lufsEq >= kMatchGateLUFS) {
+                    sg_ab.ringRef[sg_ab.ringIdx] = msRef;
+                    sg_ab.ringEq[sg_ab.ringIdx] = msEq;
+                    sg_ab.ringIdx = (sg_ab.ringIdx + 1u) % (uint32_t)kMatchMaxBlocks;
+                    if (sg_ab.validBlocks < (uint32_t)kMatchMaxBlocks) sg_ab.validBlocks++;
+                    if (sg_ab.validBlocks >= (uint32_t)kMatchMaxBlocks) {
+                        lockLoudnessMatchFromRing(rate);
+                        measureNow = false;
+                    }
+                }
+            }
+        }
+
+        if (sg_ab.rampActive) {
+            sg_ab.rampPos++;
+            double w = 0.5 * (1.0 - cos(M_PI * (double)sg_ab.rampPos / (double)sg_ab.rampLen));
+            sg_ab.gainLin = sg_ab.rampFrom + (sg_ab.rampTo - sg_ab.rampFrom) * w;
+            if (sg_ab.rampPos >= sg_ab.rampLen) {
+                sg_ab.gainLin = sg_ab.rampTo;
+                sg_ab.rampActive = false;
+            }
+        }
+
+        if (sg_ab.abXfadeActive) {
+            sg_ab.abXfadePos++;
+            double w = 0.5 * (1.0 - cos(M_PI * (double)sg_ab.abXfadePos / (double)sg_ab.abXfadeLen));
+            sg_ab.abMix = sg_ab.abXfadeFrom + (sg_ab.abXfadeTo - sg_ab.abXfadeFrom) * w;
+            if (sg_ab.abXfadePos >= sg_ab.abXfadeLen) {
+                sg_ab.abMix = sg_ab.abXfadeTo;
+                sg_ab.abXfadeActive = false;
+            }
+        }
+
+        double trim = trimFrom + (trimTo - trimFrom) * (double)(n + 1) / (double)count;
+        double wB = sg_ab.abMix;
+        double wA = 1.0 - wB;
+        double gM = sg_ab.gainLin;
+        if (wA == 0.0 && gM == 1.0) {
+            for (uint32_t c = 0; c < channels; c++) mixOut[c][n] = eqOut[c][n] * trim;
+        } else {
+            for (uint32_t c = 0; c < channels; c++) {
+                mixOut[c][n] = inDry[c][n] * wA + (eqOut[c][n] * gM * trim) * wB;
+            }
+        }
+    }
 
     // 2. Final Hybrid True-Peak Limiter (constant latency D = 32 + length)
     uint32_t length = sg_limit.length;
@@ -941,17 +1241,6 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
     uint32_t winMod = length + kDequeExtra;
     uint64_t winSpan = (uint64_t)(length + kTPWindowLead);
 
-    double seconds = (double)count / rate;
-    double trimFrom = pow(10.0, sg_limit.trim / 20.0);
-    if (wantLimit) {
-        if (sg_limit.busy > kBusy) sg_limit.trim -= kTrimDown * seconds;
-        else if (sg_limit.busy < kIdle) sg_limit.trim += kTrimUp * seconds;
-        sg_limit.trim = fmax(-peakFloor, fmin(0.0, sg_limit.trim));
-    } else {
-        sg_limit.trim = fmin(0.0, sg_limit.trim + kTrimDown * 2.0 * seconds);
-        sg_limit.busy *= exp(-seconds / 0.1);
-    }
-    double trimTo = pow(10.0, sg_limit.trim / 20.0);
     double rise = 1.0 - exp(-1.0 / (kRelease * rate));
 
     double sum = 0.0;
@@ -965,7 +1254,6 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
         bool sampleLimit = wantLimit || (sg_limit.protectTailFrames > 0);
         if (!wantLimit && sg_limit.protectTailFrames > 0) sg_limit.protectTailFrames--;
 
-        double trim = trimFrom + (trimTo - trimFrom) * (double)(n + 1) / (double)count;
         uint32_t pos = sg_limit.tpPos;
         uint32_t hStart = (pos + 1) % kTPTaps;
         uint64_t frame = sg_limit.frame;
@@ -974,7 +1262,7 @@ static double runContractBBlock(const double inDry[kEqualizerMaxChannels][kStep]
         double aligned[kEqualizerMaxChannels];
 
         for (uint32_t c = 0; c < channels; c++) {
-            double val = eqOut[c][n] * trim;
+            double val = mixOut[c][n];
             sg_limit.tpHist[c][pos] = val;
             sg_limit.tpHist[c][pos + kTPTaps] = val;
             const double *h = &sg_limit.tpHist[c][hStart];
@@ -1139,6 +1427,7 @@ static bool handleRateMismatch(double rate, float *const *lanes, uint32_t channe
 
         clearBankState(&sg_run.cur);
         clearBankState(&sg_run.prev);
+        resetABAndMatch(sg_run.rate, false, false, true);
         if (sg_run.rate > 0) resetLimiter(sg_run.rate, false);
         sg_run.xfadeActive = false;
         sg_run.xfadePos = sg_run.xfadeLen = 0;
@@ -1349,6 +1638,7 @@ static bool run(const void *owner, double rate, float *const *lanes, uint32_t ch
     if (silent && sg_run.mode == kModeActive && sg_run.silentQuietFrames >= (uint64_t)(kSilenceDrainSeconds * rate)) {
         clearBankState(&sg_run.cur);
         clearBankState(&sg_run.prev);
+        clearKWeightStates();
         resetHybridGuard();
     }
 
@@ -1413,5 +1703,8 @@ EqualizerStats EqualizerReadStats(void) {
         atomic_load_explicit(&sg_appliedGen, memory_order_acquire),
         EqualizerIsTransitionComplete(),
         EqualizerCurrentProtectionState(),
+        EqualizerLoudnessMatchGainDB(),
+        EqualizerIsLoudnessMatchLocked(),
+        EqualizerIsABReferenceActive(),
     };
 }

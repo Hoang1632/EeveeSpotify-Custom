@@ -10,11 +10,12 @@ struct EqualizerOptions: Codable, Equatable {
     var gains = Equalizer.flat
     var preamp = 0.0
     var preventClipping = true
+    var loudnessMatch = false
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, gains, preamp, preventClipping
+        case enabled, gains, preamp, preventClipping, loudnessMatch
     }
 
     // options saved before a field existed keep decoding cleanly.
@@ -24,6 +25,7 @@ struct EqualizerOptions: Codable, Equatable {
         gains = try container.decodeIfPresent([Double].self, forKey: .gains) ?? Equalizer.flat
         preamp = try container.decodeIfPresent(Double.self, forKey: .preamp) ?? 0.0
         preventClipping = try container.decodeIfPresent(Bool.self, forKey: .preventClipping) ?? true
+        loudnessMatch = try container.decodeIfPresent(Bool.self, forKey: .loudnessMatch) ?? false
     }
 }
 
@@ -137,8 +139,27 @@ enum Equalizer {
     }
 
     @discardableResult
-    static func apply(_ options: EqualizerOptions = UserDefaults.equalizerOptions) -> UInt64 {
-        EeveeEqualizerSet(options.enabled, normalized(options.gains), clampedPreamp(options.preamp), options.preventClipping)
+    static func apply(_ options: EqualizerOptions = UserDefaults.equalizerOptions, abReference: Bool = false) -> UInt64 {
+        let gen = EeveeEqualizerSet(options.enabled, normalized(options.gains), clampedPreamp(options.preamp), options.preventClipping)
+        let abGen = EeveeEqualizerSetAB(options.enabled && abReference, options.loudnessMatch)
+        return max(gen, abGen)
+    }
+
+    @discardableResult
+    static func setAB(reference: Bool, loudnessMatch: Bool) -> UInt64 {
+        EeveeEqualizerSetAB(reference, loudnessMatch)
+    }
+
+    static var isABReferenceActive: Bool {
+        EeveeEqualizerIsABReferenceActive()
+    }
+
+    static var isLoudnessMatchLocked: Bool {
+        EeveeEqualizerIsLoudnessMatchLocked()
+    }
+
+    static var loudnessMatchGainDB: Double {
+        EeveeEqualizerLoudnessMatchGainDB()
     }
 
     // MARK: - your presets

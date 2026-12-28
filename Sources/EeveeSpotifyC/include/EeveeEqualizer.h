@@ -45,13 +45,26 @@ BOOL EeveeEqualizerIsTransitionComplete(void);
 // Truthful protection state of the render engine's most recent buffer.
 EeveeEqualizerProtectionState EeveeEqualizerCurrentProtectionState(void);
 
+// YES iff latency-aligned A/B is auditioning Original Reference A inside Contract B.
+BOOL EeveeEqualizerIsABReferenceActive(void);
+
+// YES iff the optional 3.0s K-weighted loudness matcher has locked its static gain.
+BOOL EeveeEqualizerIsLoudnessMatchLocked(void);
+
+// Currently applied K-weighted loudness match gain in dB (0.0 when off).
+double EeveeEqualizerLoudnessMatchGainDB(void);
+
 // Signal a seek/skip/route discontinuity so the render thread drops stale audio rather than fading across it.
 void EeveeEqualizerNotifyDiscontinuity(void);
 
 // on, the sound goes through `gains` (EeveeEqualizerBandCount in dB, +-12), static `preampDB` (-12..+6, combined
 // with correction preamp), and the headphone correction; off, returns to Contract A True Bypass (0 latency).
-// With `preventClipping`, a final 4x+parabolic True-Peak Limiter protects the output. Returns published generation.
+// With `preventClipping`, a final Hybrid True-Peak Limiter protects the output. Returns published generation.
 uint64_t EeveeEqualizerSet(BOOL on, const double *gains, double preampDB, BOOL preventClipping);
+
+// Configure latency-aligned A/B auditioning (`abReference` auditions Original Reference A inside Contract B;
+// `loudnessMatch` enables optional 3.0s K-weighted locked loudness matching, OFF by default). Returns published generation.
+uint64_t EeveeEqualizerSetAB(BOOL abReference, BOOL loudnessMatch);
 
 // the headphone correction under the bands, `count` filters (0 for none; past EeveeEqualizerMaxCorrection the rest
 // are left out), each a kind, a frequency in Hz, a gain in dB and a Q, plus `preampDB` parsed from AutoEq (0 if none).

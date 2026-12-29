@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           {
             echo "=== Compiling Tests/Gate4DSP/gate4_native_au_test.m against real AudioToolbox.framework ==="
-            clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc \
+            clang -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc \
               -ISources/EeveeSpotifyC/Equalizer -ISources/EeveeSpotifyC/SpeedPitch \
               Tests/Gate4DSP/gate4_native_au_test.m \
               Sources/EeveeSpotifyC/Equalizer/Equalizer.m \

@@ -515,6 +515,11 @@ static void *slowCallbackThread(void *arg) {
     return NULL;
 }
 
+static void sleepUs(unsigned int us) {
+    struct timespec ts = { .tv_sec = (time_t)(us / 1000000u), .tv_nsec = (long)((us % 1000000u) * 1000u) };
+    nanosleep(&ts, NULL);
+}
+
 static void *dekkerRenderStressThread(void *arg) {
     GateThreadArg *a = (GateThreadArg *)arg;
     float bufL[64], bufR[64];
@@ -531,6 +536,10 @@ static void *dekkerRenderStressThread(void *arg) {
             atomic_fetch_add(&a->rendersDone, 1);
         }
         EeveeRenderGateLeave(a->gate, 0);
+        /* 50 us inter-callback cadence (~20,000 cb/s, >100x faster than CoreAudio 5333 us) avoids
+           2 ns ARM64 STLR/LDAR zero-gap re-entry starving a 250 us sleeping poller while still
+           hammering concurrent Dekker Enter/Leave vs Disengage. */
+        sleepUs(50);
     }
     return NULL;
 }
@@ -810,6 +819,7 @@ int main(void) {
     pthread_join(ts, NULL);
     CHECK(EeveeRenderGateDisengage(&gate, 400, 250), "G3-10b final quiesce");
     EeveeTimePitchDispose(atomic_exchange(&gate.pullSlot, NULL));
+    CHECK(atomic_load(&sarg.rendersDone) >= 25, "G3-10b concurrent renders executed");
     CHECK(atomic_load(&g_f.liveInstances) == 0, "G3-10b zero leaks & zero use-after-free");
 
     /* G3-10c: REAL PRODUCTION EeveeMixerDisposeTracker — exact Point 2 mixer sequence + outputMask isolation! */

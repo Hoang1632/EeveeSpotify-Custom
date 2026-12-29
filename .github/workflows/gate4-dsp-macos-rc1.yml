@@ -1,0 +1,216 @@
+name: Gate 4 DSP macOS / Xcode ARM64 Verification (RC1)
+
+on:
+  push:
+    branches:
+      - ci/gate4-macos-rc1
+  workflow_dispatch:
+    inputs:
+      verify_commit:
+        description: "Pinned DSP commit SHA to verify zero diff against (Sources/ and layout/)"
+        default: "f87b704840507bedcb126a8bf3c77462ac4ba840"
+        required: true
+        type: string
+
+concurrency:
+  group: gate4-dsp-macos-rc1
+  cancel-in-progress: false
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+  SWIFTPROTOBUF_VERSION: "1.29.0"
+  PINNED_DSP_SHA: "f87b704840507bedcb126a8bf3c77462ac4ba840"
+
+jobs:
+  gate4-macos-verify:
+    name: Sequential macOS Xcode ARM64 DSP Verification & Rootless .deb
+    runs-on: macos-latest
+    steps:
+      - name: Checkout ci/gate4-macos-rc1
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Setup Xcode 26.3.0
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.3.0"
+
+      - name: Prepare log directory & audit exact DSP source pin
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate4-out/logs"
+          {
+            echo "=== ENVIRONMENT & GIT PIN AUDIT ==="
+            date -u
+            uname -a
+            sw_vers
+            xcodebuild -version
+            echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-version) ($(xcrun --sdk iphoneos --show-sdk-path))"
+            clang --version
+            swiftc --version
+            echo "HEAD: $(git rev-parse HEAD)"
+            echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
+            echo "Pinned DSP SHA: ${PINNED_DSP_SHA}"
+            git merge-base --is-ancestor "${PINNED_DSP_SHA}" HEAD
+            DIFF_SRC="$(git diff "${PINNED_DSP_SHA}" HEAD -- Sources/ layout/)"
+            if [ -n "$DIFF_SRC" ]; then
+              echo "ERROR: Sources/ or layout/ diverged from pinned DSP commit ${PINNED_DSP_SHA}!"
+              git diff --stat "${PINNED_DSP_SHA}" HEAD -- Sources/ layout/
+              exit 1
+            fi
+            echo "PASS: Sources/ and layout/ are 100% byte-identical to pinned DSP commit ${PINNED_DSP_SHA}."
+            git log -n 5 --oneline
+          } 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/00_env_and_pin_audit.log"
+
+      - name: "[1/5] Run Repo Regression Tests (Scripts/run-tests.sh)"
+        run: |
+          set -euo pipefail
+          bash Scripts/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/01_run_tests.log"
+
+      - name: "[2/5] Run Gate 1-3 C/pthread Harnesses with Apple Clang (-Wall -Wextra -Werror)"
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/qa-venv"
+          "$RUNNER_TEMP/qa-venv/bin/pip" install --quiet numpy
+          PY="$RUNNER_TEMP/qa-venv/bin/python"
+          TMP_C="$RUNNER_TEMP/c-qa"
+          mkdir -p "$TMP_C"
+          cp Sources/EeveeSpotifyC/Equalizer/Equalizer.m "$TMP_C/Equalizer.c"
+          cp Sources/EeveeSpotifyC/Equalizer/Equalizer.h "$TMP_C/Equalizer.h"
+          {
+            echo "=== Compiling Equalizer.m as shared dylib with Apple Clang ==="
+            clang -std=gnu11 -O2 -Wall -Wextra -Werror -dynamiclib -fPIC "$TMP_C/Equalizer.c" -lm -o "$TMP_C/libequalizer.dylib"
+            echo "=== Gate 1 v3 C QA ==="
+            "$PY" Tests/Gate4DSP/gate1_v3_c_qa.py "$TMP_C/libequalizer.dylib"
+            echo "=== Gate 2 v2 C QA ==="
+            "$PY" Tests/Gate4DSP/gate2_c_qa.py "$TMP_C/libequalizer.dylib"
+            echo "=== Gate 3 v2+G4 C+pthread QA ==="
+            CC=clang "$PY" Tests/Gate4DSP/gate3_c_qa.py Sources/EeveeSpotifyC/SpeedPitch
+          } 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/02_gate1_2_3_clang.log"
+
+      - name: "[3/5] Run Gate 4 Real Apple AudioToolbox (AUNewTimePitch + AUVarispeed) + Equalizer.m Test"
+        run: |
+          set -euo pipefail
+          {
+            echo "=== Compiling Tests/Gate4DSP/gate4_native_au_test.m against real AudioToolbox.framework ==="
+            clang -std=gnu11 -O2 -Wall -Wextra -Werror -fobjc-arc \
+              -ISources/EeveeSpotifyC/Equalizer -ISources/EeveeSpotifyC/SpeedPitch \
+              Tests/Gate4DSP/gate4_native_au_test.m \
+              Sources/EeveeSpotifyC/Equalizer/Equalizer.m \
+              Sources/EeveeSpotifyC/SpeedPitch/TimePitch.m \
+              -framework Foundation -framework AudioToolbox -lm \
+              -o "$RUNNER_TEMP/gate4_native_au_test"
+            echo "=== Executing gate4_native_au_test ==="
+            "$RUNNER_TEMP/gate4_native_au_test"
+          } 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/03_gate4_native_au.log"
+
+      - name: "[4/5] Setup Theos, Build EeveeSwiftProtobuf & Compile Full iOS ARM64 Rootless .deb"
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: ${{ github.workspace }}/theos
+          submodules: recursive
+
+      - name: Install build tools & build EeveeSwiftProtobuf + Rootless ARM64 .deb
+        env:
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          brew install make dpkg ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          {
+            echo "=== Checking Metal Toolchain ==="
+            xcrun -sdk iphoneos metal --version || true
+            echo "=== Building EeveeSwiftProtobuf.framework ==="
+            chmod +x Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
+            Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
+            echo "=== Building Rootless iOS ARM64 .deb (make package FINALPACKAGE=1) ==="
+            THEOS_PACKAGE_SCHEME=rootless make package FINALPACKAGE=1
+            ls -la packages
+          } 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/04_xcode_arm64_deb_build.log"
+
+      - name: "[5/5] Audit Compiled ARM64 Mach-O Binary & Generate SHA256SUMS"
+        run: |
+          set -euo pipefail
+          DEB_PATH="$(find packages -name 'com.eevee.spotify_*.deb' | head -n 1)"
+          [ -n "$DEB_PATH" ] || { echo "ERROR: .deb not produced" >&2; exit 1; }
+          cp -f "$DEB_PATH" "$RUNNER_TEMP/gate4-out/"
+          EXTRACT="$RUNNER_TEMP/deb-extract"
+          rm -rf "$EXTRACT" && mkdir -p "$EXTRACT"
+          dpkg-deb -x "$DEB_PATH" "$EXTRACT"
+          DYLIB="$(find "$EXTRACT" -name 'EeveeSpotify.dylib' | head -n 1)"
+          METALLIB="$(find "$EXTRACT" -name 'KaraokeBackgroundShader.metallib' | head -n 1 || true)"
+          [ -n "$DYLIB" ] || { echo "ERROR: EeveeSpotify.dylib missing from .deb" >&2; exit 1; }
+          {
+            echo "=== .deb metadata ==="
+            dpkg-deb --info "$DEB_PATH"
+            echo "=== .deb contents ==="
+            dpkg-deb --contents "$DEB_PATH"
+            echo "=== Mach-O Architecture ==="
+            file "$DYLIB"
+            echo "=== Dynamic Library Dependencies (otool -L) ==="
+            otool -L "$DYLIB"
+            otool -L "$DYLIB" | grep -Fq "AudioToolbox.framework" || { echo "ERROR: AudioToolbox.framework not linked!" >&2; exit 1; }
+            echo "=== DSP Integration Symbol Verification ==="
+            for sym in \
+              EeveeEqualizerSet \
+              EeveeEqualizerSetAB \
+              EeveeEqualizerCurrentLoudnessMatchState \
+              EeveeEqualizerCurrentProtectionState \
+              EeveeEqualizerNotifyDiscontinuity \
+              EeveeEqualizerCurve \
+              EeveeSpeedPitchInstall \
+              EeveeSpeedPitchSetSpeed \
+              EeveeSpeedPitchSetSemitones \
+              EeveeSpeedPitchSetPitchFollowsSpeed \
+              EeveeSpeedPitchState \
+              EeveeSpeedPitchLastError \
+              EeveeSpeedPitchOutputGeneration \
+              EeveeTimePitchApplyTransaction \
+              EeveeRenderGateTryCompleteDispose \
+              EeveeMixerDisposeTryComplete \
+              EeveeRenderProfilerRecord; do
+              nm -gU "$DYLIB" 2>/dev/null | grep -Fq "$sym" || strings "$DYLIB" | grep -Fq "$sym" || {
+                echo "ERROR: Missing expected DSP symbol: $sym" >&2
+                exit 1
+              }
+              echo "  [OK] $sym"
+            done
+            echo "=== Metal Shader Check ==="
+            [ -n "$METALLIB" ] && echo "  [OK] $METALLIB" || echo "  [WARN] metallib not found"
+            echo "=== Signing Status (Honest Report) ==="
+            echo "  Produced artifact: unsigned rootless ARM64 tweak .deb (NO Apple signing cert / NO IPA signed in CI)."
+          } 2>&1 | tee "$RUNNER_TEMP/gate4-out/logs/05_arm64_binary_audit.log"
+
+          cd "$RUNNER_TEMP/gate4-out"
+          shasum -a 256 "$(basename "$DEB_PATH")" logs/*.log > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          {
+            echo "## Gate 4 macOS / Xcode 26.3 ARM64 Verification Summary"
+            echo "- **Pinned DSP Commit:** \`${PINNED_DSP_SHA}\` (100% identical \`Sources/\` & \`layout/\`)"
+            echo "- **CI Commit:** \`$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)\`"
+            echo "- **Produced Artifact:** \`$(basename "$DEB_PATH")\` (unsigned rootless ARM64 tweak; no Apple signing cert in CI)"
+            echo ""
+            echo "### Real Apple AudioToolbox Test Output (\`gate4_native_au_test.m\`)"
+            echo '```text'
+            cat logs/03_gate4_native_au.log
+            echo '```'
+            echo ""
+            echo "### SHA256SUMS"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Gate 4 RC1 ARM64 .deb & Verification Logs Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gate4-RC1-macOS-ARM64-Verification
+          path: ${{ runner.temp }}/gate4-out/
+          if-no-files-found: warn

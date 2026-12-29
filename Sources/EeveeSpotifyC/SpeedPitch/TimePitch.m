@@ -597,7 +597,18 @@ void EeveeRenderGateInit(EeveeRenderGate *gate) {
     for (int i = 0; i < kEeveeMaxOutputs; i++) {
         atomic_store_explicit(&gate->busy[i], false, memory_order_relaxed);
         atomic_store_explicit(&gate->pendingDispose[i], false, memory_order_relaxed);
+        atomic_store_explicit(&gate->slotGen[i], 0u, memory_order_relaxed);
+        atomic_store_explicit(&gate->pendingUnit[i], NULL, memory_order_relaxed);
+        atomic_store_explicit(&gate->pendingGen[i], 0u, memory_order_relaxed);
     }
+}
+
+uint64_t EeveeRenderGateBindSlot(EeveeRenderGate *gate, int outputIndex) {
+    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return 0u;
+    atomic_store_explicit(&gate->pendingDispose[outputIndex], false, memory_order_release);
+    atomic_store_explicit(&gate->pendingUnit[outputIndex], NULL, memory_order_release);
+    atomic_store_explicit(&gate->pendingGen[outputIndex], 0u, memory_order_release);
+    return atomic_fetch_add_explicit(&gate->slotGen[outputIndex], 1u, memory_order_acq_rel) + 1u;
 }
 
 EeveeTimePitch *EeveeRenderGateEnter(EeveeRenderGate *gate, int outputIndex, bool pull, bool *outIsMusic) {
@@ -656,22 +667,124 @@ bool EeveeRenderGateTrySwitchMusic(EeveeRenderGate *gate, int nextIndex, int max
     return true;
 }
 
-bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex) {
-    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return false;
-    // Returns true only on the first request so callers never schedule duplicate disposes.
-    return !atomic_exchange_explicit(&gate->pendingDispose[outputIndex], true, memory_order_acq_rel);
+bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex, void *unit, uint64_t *outGen) {
+    if (outGen) *outGen = 0u;
+    if (!gate || !unit || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return false;
+    // Block duplicate dispose requests BEFORE any TryCompleteDispose call or deferred timer scheduling.
+    if (atomic_exchange_explicit(&gate->pendingDispose[outputIndex], true, memory_order_acq_rel)) {
+        return false;
+    }
+    uint64_t gen = atomic_load_explicit(&gate->slotGen[outputIndex], memory_order_acquire);
+    if (gen == 0u) {
+        gen = atomic_fetch_add_explicit(&gate->slotGen[outputIndex], 1u, memory_order_acq_rel) + 1u;
+    }
+    atomic_store_explicit(&gate->pendingUnit[outputIndex], unit, memory_order_release);
+    atomic_store_explicit(&gate->pendingGen[outputIndex], gen, memory_order_release);
+    if (outGen) *outGen = gen;
+    return true;
 }
 
-bool EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs) {
-    if (!gate || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return false;
-    if (!atomic_load_explicit(&gate->pendingDispose[outputIndex], memory_order_acquire)) return false;
+EeveeDisposeStatus EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, void *unit, uint64_t gen,
+                                                     int maxPolls, unsigned int pollUs) {
+    if (!gate || !unit || gen == 0u || outputIndex < 0 || outputIndex >= kEeveeMaxOutputs) return EeveeDisposeStale;
+    if (!atomic_load_explicit(&gate->pendingDispose[outputIndex], memory_order_acquire)) return EeveeDisposeStale;
+    if (atomic_load_explicit(&gate->pendingUnit[outputIndex], memory_order_acquire) != unit
+        || atomic_load_explicit(&gate->pendingGen[outputIndex], memory_order_acquire) != gen
+        || atomic_load_explicit(&gate->slotGen[outputIndex], memory_order_acquire) != gen) {
+        // Already completed or slot was rebound to a newer unit/generation -> caller MUST stop retrying.
+        return EeveeDisposeStale;
+    }
     bool isMusic = (atomic_load_explicit(&gate->musicIndex, memory_order_acquire) == outputIndex);
     bool idle = isMusic ? EeveeRenderGateDisengage(gate, maxPolls, pollUs)
                         : EeveeRenderGateWaitOutput(gate, outputIndex, maxPolls, pollUs);
-    if (!idle) return false;
+    if (!idle) return EeveeDisposeBusy;
+    // Re-verify exact (unit, gen) and atomically claim completion ONCE via pendingGen CAS (gen -> 0).
+    if (atomic_load_explicit(&gate->pendingUnit[outputIndex], memory_order_acquire) != unit
+        || atomic_load_explicit(&gate->slotGen[outputIndex], memory_order_acquire) != (uint_fast64_t)gen) {
+        return EeveeDisposeStale;
+    }
+    uint_fast64_t expectedGen = (uint_fast64_t)gen;
+    if (!atomic_compare_exchange_strong_explicit(&gate->pendingGen[outputIndex], &expectedGen, (uint_fast64_t)0u,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return EeveeDisposeStale;
+    }
     if (isMusic) atomic_store_explicit(&gate->musicIndex, -1, memory_order_seq_cst);
-    // Atomically consume pendingDispose token so the caller invokes the underlying dispose EXACTLY ONCE.
-    return atomic_exchange_explicit(&gate->pendingDispose[outputIndex], false, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&gate->slotGen[outputIndex], 1u, memory_order_acq_rel);
+    atomic_store_explicit(&gate->pendingUnit[outputIndex], NULL, memory_order_release);
+    atomic_store_explicit(&gate->pendingDispose[outputIndex], false, memory_order_release);
+    return EeveeDisposeCompleted;
+}
+
+void EeveeMixerDisposeInit(EeveeMixerDisposeTracker *tracker) {
+    if (!tracker) return;
+    atomic_store_explicit(&tracker->nextGen, 0u, memory_order_relaxed);
+    for (int i = 0; i < kEeveeMaxPendingMixers; i++) {
+        atomic_store_explicit(&tracker->unit[i], NULL, memory_order_relaxed);
+        atomic_store_explicit(&tracker->gen[i], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tracker->outputMask[i], 0u, memory_order_relaxed);
+    }
+}
+
+bool EeveeMixerDisposeIsPending(const EeveeMixerDisposeTracker *tracker, const void *mixerUnit) {
+    if (!tracker || !mixerUnit) return false;
+    for (int i = 0; i < kEeveeMaxPendingMixers; i++) {
+        if (atomic_load_explicit(&tracker->unit[i], memory_order_acquire) == mixerUnit) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EeveeMixerDisposeRequest(EeveeMixerDisposeTracker *tracker, void *mixerUnit, uint32_t outputMask, uint64_t *outGen) {
+    if (outGen) *outGen = 0u;
+    if (!tracker || !mixerUnit) return false;
+    // Reject duplicate requests for the same mixerUnit while already pending.
+    for (int i = 0; i < kEeveeMaxPendingMixers; i++) {
+        if (atomic_load_explicit(&tracker->unit[i], memory_order_acquire) == mixerUnit) {
+            return false;
+        }
+    }
+    for (int i = 0; i < kEeveeMaxPendingMixers; i++) {
+        void *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(&tracker->unit[i], &expected, mixerUnit,
+                                                    memory_order_acq_rel, memory_order_relaxed)) {
+            uint64_t g = atomic_fetch_add_explicit(&tracker->nextGen, 1u, memory_order_acq_rel) + 1u;
+            atomic_store_explicit(&tracker->outputMask[i], outputMask, memory_order_relaxed);
+            atomic_store_explicit(&tracker->gen[i], g, memory_order_release);
+            if (outGen) *outGen = g;
+            return true;
+        }
+    }
+    return false;
+}
+
+EeveeDisposeStatus EeveeMixerDisposeTryComplete(EeveeMixerDisposeTracker *tracker, EeveeRenderGate *gate,
+                                                void *mixerUnit, uint64_t gen, int maxPolls, unsigned int pollUs) {
+    if (!tracker || !gate || !mixerUnit || gen == 0u) return EeveeDisposeStale;
+    int slot = -1;
+    uint32_t mask = 0u;
+    for (int i = 0; i < kEeveeMaxPendingMixers; i++) {
+        if (atomic_load_explicit(&tracker->gen[i], memory_order_acquire) == gen
+            && atomic_load_explicit(&tracker->unit[i], memory_order_acquire) == mixerUnit) {
+            mask = atomic_load_explicit(&tracker->outputMask[i], memory_order_relaxed);
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return EeveeDisposeStale;
+    for (int i = 0; i < kEeveeMaxOutputs; i++) {
+        if (mask != 0u && !(mask & (1u << i))) continue;
+        if (!EeveeRenderGateWaitOutput(gate, i, maxPolls, pollUs)) return EeveeDisposeBusy;
+    }
+    // Claim gen exclusively FIRST (gen -> 0) while unit[slot] still holds slot ownership, then clear unit[slot] LAST.
+    uint_fast64_t expectedGen = (uint_fast64_t)gen;
+    if (!atomic_compare_exchange_strong_explicit(&tracker->gen[slot], &expectedGen, (uint_fast64_t)0u,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return EeveeDisposeStale;
+    }
+    atomic_store_explicit(&tracker->outputMask[slot], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tracker->unit[slot], NULL, memory_order_release);
+    return EeveeDisposeCompleted;
 }
 
 static const uint32_t kProfilerUpperUs[kEeveeProfilerBuckets] = {
@@ -679,10 +792,23 @@ static const uint32_t kProfilerUpperUs[kEeveeProfilerBuckets] = {
     2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000, UINT32_MAX,
 };
 
+// Lock-free atomic max via CAS retry loop (guaranteed system-wide progress, zero mutex/blocking).
 static void atomicMaxU64(atomic_uint_fast64_t *target, uint64_t value) {
-    uint64_t cur = atomic_load_explicit(target, memory_order_relaxed);
-    while (value > cur && !atomic_compare_exchange_weak_explicit(target, &cur, value, memory_order_relaxed, memory_order_relaxed)) {
+    uint_fast64_t val = (uint_fast64_t)value;
+    uint_fast64_t cur = atomic_load_explicit(target, memory_order_relaxed);
+    while (val > cur && !atomic_compare_exchange_weak_explicit(target, &cur, val, memory_order_relaxed, memory_order_relaxed)) {
     }
+}
+
+void EeveeRenderProfilerReset(EeveeRenderProfiler *prof) {
+    if (!prof) return;
+    for (int i = 0; i < kEeveeProfilerBuckets; i++) {
+        atomic_store_explicit(&prof->buckets[i], 0u, memory_order_relaxed);
+    }
+    atomic_store_explicit(&prof->totalCallbacks, 0u, memory_order_relaxed);
+    atomic_store_explicit(&prof->overBudgetCallbacks, 0u, memory_order_relaxed);
+    atomic_store_explicit(&prof->maxElapsedUs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&prof->maxLoadPermille, 0u, memory_order_relaxed);
 }
 
 void EeveeRenderProfilerRecord(EeveeRenderProfiler *prof, uint64_t elapsedUs, uint64_t budgetUs) {

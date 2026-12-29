@@ -138,18 +138,29 @@ int EeveeTimePitchCacheActiveCount(const EeveeTimePitchCache *cache);
 // Disposes all cached units (control thread only after confirming zero active renders).
 void EeveeTimePitchCacheDisposeAll(EeveeTimePitchCache *cache);
 
-// 4. Dekker seq_cst Render Admission Gate, Quiesce Timeout, Deferred Owner Switch & Dispose-Once Coordinator.
+// 4. Dekker seq_cst Render Admission Gate, Quiesce Timeout, Deferred Owner Switch & Generation-Verified Dispose-Once.
+typedef enum {
+    EeveeDisposeBusy = 0,          // Callback still active past wait budget; caller may retry this exact (slot, unit, gen)
+    EeveeDisposeCompleted = 1,     // Exclusively claimed ONCE -> caller clears slot and calls underlying dispose
+    EeveeDisposeStale = 2,         // Already completed, duplicate, or slot rebound to a newer generation -> STOP timer
+} EeveeDisposeStatus;
+
 typedef struct {
     atomic_bool engaged;
     atomic_bool busy[kEeveeMaxOutputs];
     atomic_int musicIndex;                       // -1 when none, else [0..kEeveeMaxOutputs-1]
     atomic_bool pendingDispose[kEeveeMaxOutputs];
+    atomic_uint_fast64_t slotGen[kEeveeMaxOutputs];
+    _Atomic(void *) pendingUnit[kEeveeMaxOutputs];
+    atomic_uint_fast64_t pendingGen[kEeveeMaxOutputs];
     _Atomic(EeveeTimePitch *) pullSlot;
     _Atomic(EeveeTimePitch *) inPlaceSlot;
 } EeveeRenderGate;
 
 void EeveeRenderGateInit(EeveeRenderGate *gate);
-// Render thread (wait-free, zero locks): publishes busy[idx]=true (seq_cst), verifies musicIndex & engaged (seq_cst),
+// Control thread: binds a newly allocated output slot, bumping its monotonic slotGen and clearing stale dispose state.
+uint64_t EeveeRenderGateBindSlot(EeveeRenderGate *gate, int outputIndex);
+// Render thread (zero locks/allocs): publishes busy[idx]=true (seq_cst), verifies pendingDispose/musicIndex/engaged,
 // and ONLY THEN loads pullSlot/inPlaceSlot (acquire). Caller MUST pair with EeveeRenderGateLeave.
 EeveeTimePitch *EeveeRenderGateEnter(EeveeRenderGate *gate, int outputIndex, bool pull, bool *outIsMusic);
 void EeveeRenderGateLeave(EeveeRenderGate *gate, int outputIndex);
@@ -158,12 +169,37 @@ bool EeveeRenderGateDisengage(EeveeRenderGate *gate, int maxPolls, unsigned int 
 bool EeveeRenderGateWaitOutput(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs);
 // Control thread: switches musicIndex ONLY if disengage confirms all outputs idle; returns false leaving owner unchanged on timeout.
 bool EeveeRenderGateTrySwitchMusic(EeveeRenderGate *gate, int nextIndex, int maxPolls, unsigned int pollUs);
-// Control thread: requests disposal of outputIndex. Returns true EXACTLY ONCE after outputIndex (and all outputs if
-// it is musicIndex) is confirmed idle; returns false on quiesce timeout so caller defers without premature dispose.
-bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex);
-bool EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs);
+// Control thread: requests disposal for (outputIndex, unit). Returns true ONLY on the first request for the active slot,
+// recording its exact (unit, generation) into *outGen. Duplicate requests return false and MUST NOT call TryCompleteDispose.
+bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex, void *unit, uint64_t *outGen);
+// Control thread: checks (outputIndex, unit, gen) match. Returns Completed ONCE when idle (bumping slotGen and clearing pending),
+// Busy if callback still holds busy[outputIndex], or Stale if already completed / rebound to another unit (caller MUST stop timer).
+EeveeDisposeStatus EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, void *unit, uint64_t gen,
+                                                     int maxPolls, unsigned int pollUs);
 
-// 5. Wait-Free Render Callback Latency Profiler (zero alloc, zero lock; computes p50/p99/p99.9/max off render thread).
+// 4b. Generation-verified deferred mixer disposal tracker (deduplicates duplicate dispose calls & halts stale timers).
+enum { kEeveeMaxPendingMixers = 16 };
+
+typedef struct {
+    _Atomic(void *) unit[kEeveeMaxPendingMixers];
+    atomic_uint_fast64_t gen[kEeveeMaxPendingMixers];
+    atomic_uint_fast32_t outputMask[kEeveeMaxPendingMixers];
+    atomic_uint_fast64_t nextGen;
+} EeveeMixerDisposeTracker;
+
+void EeveeMixerDisposeInit(EeveeMixerDisposeTracker *tracker);
+// Returns true iff `mixerUnit` already has a deferred disposal in flight (blocks duplicate dispose before sg_dispose).
+bool EeveeMixerDisposeIsPending(const EeveeMixerDisposeTracker *tracker, const void *mixerUnit);
+// Returns true ONLY on first pending dispose for `mixerUnit` (writing its unique generation to *outGen).
+// `outputMask` is a bitmask of output indices that were fed by `mixerUnit` (0 = wait all outputs).
+// Duplicate calls while already pending return false and MUST NOT invoke TryComplete or schedule another timer.
+bool EeveeMixerDisposeRequest(EeveeMixerDisposeTracker *tracker, void *mixerUnit, uint32_t outputMask, uint64_t *outGen);
+// Checks (mixerUnit, gen): returns Completed ONCE when target outputs are idle, Busy if still active, or Stale (stop timer).
+EeveeDisposeStatus EeveeMixerDisposeTryComplete(EeveeMixerDisposeTracker *tracker, EeveeRenderGate *gate,
+                                                void *mixerUnit, uint64_t gen, int maxPolls, unsigned int pollUs);
+
+// 5. Lock-Free Render Callback Latency Profiler (zero alloc, zero mutex; atomic bucket add + lock-free CAS max;
+// computes nearest-rank p50/p99/p99.9/max off render thread). Separate instances track feed, post-render, and combined.
 enum { kEeveeProfilerBuckets = 18 };
 
 typedef struct {
@@ -181,5 +217,6 @@ typedef struct {
     double maxLoadPercent;
 } EeveeRenderProfilerSnapshot;
 
+void EeveeRenderProfilerReset(EeveeRenderProfiler *prof);
 void EeveeRenderProfilerRecord(EeveeRenderProfiler *prof, uint64_t elapsedUs, uint64_t budgetUs);
 EeveeRenderProfilerSnapshot EeveeRenderProfilerRead(const EeveeRenderProfiler *prof);

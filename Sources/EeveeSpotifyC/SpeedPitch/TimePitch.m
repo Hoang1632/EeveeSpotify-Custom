@@ -513,9 +513,11 @@ EeveeTimePitch *EeveeTimePitchCacheFindHealthy(EeveeTimePitchCache *cache, bool 
         if (e->unit && !EeveeTimePitchIsFailed(e->unit) && e->pull == pull && e->rate == rate
             && e->channels == channels && e->formatFlags == formatFlags) {
             e->lastUsed = ++cache->clock;
+            cache->hits++;
             return e->unit;
         }
     }
+    cache->misses++;
     return NULL;
 }
 
@@ -562,8 +564,18 @@ EeveeTimePitch *EeveeTimePitchCacheStoreOrEvict(EeveeTimePitchCache *cache, Eeve
     }
     if (targetIdx < 0) return NULL;
     EeveeTimePitch *evicted = cache->slots[targetIdx].unit;
+    if (evicted) cache->evictions++;
     cache->slots[targetIdx] = (EeveeCachedUnit){newUnit, pull, rate, channels, formatFlags, ++cache->clock};
     return evicted;
+}
+
+int EeveeTimePitchCacheActiveCount(const EeveeTimePitchCache *cache) {
+    if (!cache) return 0;
+    int count = 0;
+    for (int i = 0; i < kEeveeUnitCacheSlots; i++) {
+        if (cache->slots[i].unit) count++;
+    }
+    return count;
 }
 
 void EeveeTimePitchCacheDisposeAll(EeveeTimePitchCache *cache) {
@@ -660,4 +672,70 @@ bool EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, i
     if (isMusic) atomic_store_explicit(&gate->musicIndex, -1, memory_order_seq_cst);
     // Atomically consume pendingDispose token so the caller invokes the underlying dispose EXACTLY ONCE.
     return atomic_exchange_explicit(&gate->pendingDispose[outputIndex], false, memory_order_acq_rel);
+}
+
+static const uint32_t kProfilerUpperUs[kEeveeProfilerBuckets] = {
+    50, 100, 200, 300, 400, 500, 750, 1000, 1500,
+    2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000, UINT32_MAX,
+};
+
+static void atomicMaxU64(atomic_uint_fast64_t *target, uint64_t value) {
+    uint64_t cur = atomic_load_explicit(target, memory_order_relaxed);
+    while (value > cur && !atomic_compare_exchange_weak_explicit(target, &cur, value, memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
+
+void EeveeRenderProfilerRecord(EeveeRenderProfiler *prof, uint64_t elapsedUs, uint64_t budgetUs) {
+    if (!prof) return;
+    int b = kEeveeProfilerBuckets - 1;
+    for (int i = 0; i < kEeveeProfilerBuckets - 1; i++) {
+        if (elapsedUs <= (uint64_t)kProfilerUpperUs[i]) {
+            b = i;
+            break;
+        }
+    }
+    atomic_fetch_add_explicit(&prof->buckets[b], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&prof->totalCallbacks, 1u, memory_order_relaxed);
+    atomicMaxU64(&prof->maxElapsedUs, elapsedUs);
+    if (budgetUs > 0) {
+        if (elapsedUs > budgetUs) atomic_fetch_add_explicit(&prof->overBudgetCallbacks, 1u, memory_order_relaxed);
+        uint64_t permille = (elapsedUs * 1000u) / budgetUs;
+        atomicMaxU64(&prof->maxLoadPermille, permille);
+    }
+}
+
+static uint32_t percentileFromBuckets(const uint64_t counts[kEeveeProfilerBuckets], uint64_t total, uint64_t num, uint64_t den, uint32_t maxUs) {
+    if (total == 0) return 0;
+    uint64_t target = (total * num + den - 1u) / den;
+    if (target == 0) target = 1;
+    uint64_t acc = 0;
+    for (int i = 0; i < kEeveeProfilerBuckets; i++) {
+        acc += counts[i];
+        if (acc >= target) {
+            uint32_t upper = kProfilerUpperUs[i];
+            return upper > maxUs ? maxUs : upper;
+        }
+    }
+    return maxUs;
+}
+
+EeveeRenderProfilerSnapshot EeveeRenderProfilerRead(const EeveeRenderProfiler *prof) {
+    EeveeRenderProfilerSnapshot snap = {0};
+    if (!prof) return snap;
+    uint64_t counts[kEeveeProfilerBuckets];
+    uint64_t sum = 0;
+    for (int i = 0; i < kEeveeProfilerBuckets; i++) {
+        counts[i] = atomic_load_explicit(&prof->buckets[i], memory_order_relaxed);
+        sum += counts[i];
+    }
+    uint64_t maxUs64 = atomic_load_explicit(&prof->maxElapsedUs, memory_order_relaxed);
+    uint32_t maxUs = maxUs64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)maxUs64;
+    snap.totalCallbacks = sum;
+    snap.overBudgetCallbacks = atomic_load_explicit(&prof->overBudgetCallbacks, memory_order_relaxed);
+    snap.maxUs = maxUs;
+    snap.p50Us = percentileFromBuckets(counts, sum, 50, 100, maxUs);
+    snap.p99Us = percentileFromBuckets(counts, sum, 99, 100, maxUs);
+    snap.p999Us = percentileFromBuckets(counts, sum, 999, 1000, maxUs);
+    snap.maxLoadPercent = (double)atomic_load_explicit(&prof->maxLoadPermille, memory_order_relaxed) / 10.0;
+    return snap;
 }

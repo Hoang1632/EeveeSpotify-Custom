@@ -1,4 +1,5 @@
 import Combine
+import EeveeSpotifyC
 import SwiftUI
 
 // the equalizer's page, in Listening. it applies as it changes. the dots on the curve drag up and down, a double

@@ -15,7 +15,7 @@ static const double kOffAfter = 1.5;
 // an output silent this long hands the unit to one with sound, checked every kCheckEvery while two run.
 static const double kSilentFor = 1, kCheckEvery = 0.5;
 
-enum { kMaxOutputs = kEeveeMaxOutputs, kUnitCacheSlots = kEeveeUnitCacheSlots };
+enum { kMaxOutputs = kEeveeMaxOutputs };
 enum { kQuiescePolls = 400, kQuiescePollUs = 250 };
 
 #pragma mark - state
@@ -61,6 +61,7 @@ static BOOL sg_reachable;                    // Spotify's AudioOutputUnitStart c
 
 // Shared Dekker seq_cst render admission gate, active slots, and busy/dispose tracking (TimePitch.h/.m).
 static EeveeRenderGate sg_gate = { .musicIndex = -1 };
+static EeveeRenderProfiler sg_renderProfiler;
 static pthread_mutex_t sg_buildLock = PTHREAD_MUTEX_INITIALIZER;
 
 static double sg_secondsPerTick;
@@ -177,6 +178,7 @@ static BOOL fitsUnit(const AudioBufferList *data, UInt32 frames, EeveeTimePitch 
 // a RemoteIO unit's input, in place of Spotify's connection from its mixer. `refCon` is its Output.
 static OSStatus feed(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                      UInt32 frames, AudioBufferList *data) {
+    uint64_t tStart = mach_absolute_time();
     Output *output = refCon;
     int idx = outputIndexOf(output);
     bool isMusic = false;
@@ -208,6 +210,12 @@ static OSStatus feed(void *refCon, AudioUnitRenderActionFlags *flags, const Audi
         } else if (status != noErr) {
             status = pullSource(output, source, timestamp, frames, data);
         }
+    }
+    if (isMusic) {
+        double r = rateOf(&output->client);
+        uint64_t elapsedUs = (uint64_t)(seconds(mach_absolute_time() - tStart) * 1e6);
+        uint64_t budgetUs = r > 0 ? (uint64_t)(((double)frames / r) * 1e6) : 0;
+        EeveeRenderProfilerRecord(&sg_renderProfiler, elapsedUs, budgetUs);
     }
     EeveeRenderGateLeave(&sg_gate, idx);
     return status;
@@ -324,7 +332,14 @@ static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const 
         if (resetPending || atomic_load(&output->taken) || (unit && EeveeTimePitchSampleRate(unit) != rateOf(&output->hardware))) {
             unit = NULL;
         }
-        if (unit || EqualizerWanted()) processInPlace(output, unit, flags, frames, data);
+        if (unit || EqualizerWanted()) {
+            uint64_t tStart = mach_absolute_time();
+            processInPlace(output, unit, flags, frames, data);
+            double r = rateOf(&output->hardware);
+            uint64_t elapsedUs = (uint64_t)(seconds(mach_absolute_time() - tStart) * 1e6);
+            uint64_t budgetUs = r > 0 ? (uint64_t)(((double)frames / r) * 1e6) : 0;
+            EeveeRenderProfilerRecord(&sg_renderProfiler, elapsedUs, budgetUs);
+        }
     }
     EeveeRenderGateLeave(&sg_gate, idx);
     return noErr;
@@ -722,15 +737,19 @@ static OSStatus disposeUnit(AudioComponentInstance unit) {
         if (outputUnit == unit) {
             atomic_store(&output->running, false);
             atomic_store(&output->source, NULL);
-            EeveeRenderGateRequestDispose(&sg_gate, i);
+            BOOL firstReq = EeveeRenderGateRequestDispose(&sg_gate, i) ? YES : NO;
             if (EeveeRenderGateTryCompleteDispose(&sg_gate, i, kQuiescePolls, kQuiescePollUs)) {
                 atomic_store(&output->unit, NULL);
                 SPLog(@"audio: output %p disposed (Spotify's side %.0f Hz)", unit, rateOf(&output->client));
-            } else {
+            } else if (firstReq) {
                 // Keep output->unit reserved so slot is never reused while callback still runs; defer dispose-once.
                 deferOutput = YES;
                 deferredOutputIdx = i;
                 SPLog(@"audio: output %p busy past quiesce budget; deferring dispose safely", unit);
+            } else {
+                // Already deferred by an earlier dispose call for this slot; avoid duplicate sg_dispose.
+                pthread_mutex_unlock(&sg_outputsLock);
+                return noErr;
             }
             changed = YES;
         } else if (atomic_load(&output->source) == unit) {
@@ -848,12 +867,35 @@ static EeveeTimePitch *unitForFormat(OSStatus *outError) {
 
 static void report(void) {
     EeveeTimePitch *unit = atomic_load_explicit(tapped() ? &sg_gate.pullSlot : &sg_gate.inPlaceSlot, memory_order_acquire);
-    if (!unit) return;
+    EeveeRenderProfilerSnapshot prof = EeveeRenderProfilerRead(&sg_renderProfiler);
+    pthread_mutex_lock(&sg_buildLock);
+    int activeSlots = EeveeTimePitchCacheActiveCount(&sg_unitCache);
+    uint64_t hits = sg_unitCache.hits, misses = sg_unitCache.misses, evictions = sg_unitCache.evictions;
+    pthread_mutex_unlock(&sg_buildLock);
+    if (!unit) {
+        SPLog(@"telemetry: cb=%llu p50=%uus p99=%uus p99.9=%uus max=%uus maxLoad=%.1f%% overBudget=%llu cache=%d/%d (h=%llu m=%llu ev=%llu)",
+              (unsigned long long)prof.totalCallbacks, prof.p50Us, prof.p99Us, prof.p999Us, prof.maxUs,
+              prof.maxLoadPercent, (unsigned long long)prof.overBudgetCallbacks, activeSlots, kEeveeUnitCacheSlots,
+              (unsigned long long)hits, (unsigned long long)misses, (unsigned long long)evictions);
+        return;
+    }
     EeveeTimePitchStats stats = EeveeTimePitchReadStats(unit);
-    SPLog(@"%.2fx, %+.2f st, %u underruns, %u failures, largest pull %u, %.1f s of input [peakLock=%@, overlap=%@]",
+    SPLog(@"%.2fx, %+.2f st, %u underruns, %u failures, largest pull %u, %.1f s of input [peakLock=%@, overlap=%@] | "
+          @"cb=%llu p50=%uus p99=%uus p99.9=%uus max=%uus maxLoad=%.1f%% overBudget=%llu cache=%d/%d (h=%llu m=%llu ev=%llu)",
           sg_appliedSpeed, sg_appliedSemitones, stats.underruns, stats.failures, stats.largestPull, stats.consumed,
           stats.peakLockingKnown ? [NSString stringWithFormat:@"%.0f", stats.peakLocking] : @"n/a",
-          stats.overlapKnown ? [NSString stringWithFormat:@"%.1f", stats.overlap] : @"n/a");
+          stats.overlapKnown ? [NSString stringWithFormat:@"%.1f", stats.overlap] : @"n/a",
+          (unsigned long long)prof.totalCallbacks, prof.p50Us, prof.p99Us, prof.p999Us, prof.maxUs,
+          prof.maxLoadPercent, (unsigned long long)prof.overBudgetCallbacks, activeSlots, kEeveeUnitCacheSlots,
+          (unsigned long long)hits, (unsigned long long)misses, (unsigned long long)evictions);
+}
+
+static void scheduleTelemetryReport(void) {
+    static NSUInteger reportGen;
+    NSUInteger mine = ++reportGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (mine == reportGen) report();
+    });
 }
 
 // Reconciles engine/UI/clock truth whenever a parameter apply or unit setup fails.
@@ -872,6 +914,8 @@ static OSStatus reconcileTxResult(const EeveeTimePitchTxResult *tx, float attemp
     } else if (tx->status != noErr) {
         SPLog(@"AudioUnit rejected %.2fx / %+.2f st (OSStatus %d); verified rollback to %.2fx / %+.2f st",
               attemptedSpeed, attemptedSemi, (int)tx->status, tx->finalSpeed, tx->finalSemitones);
+    } else if (tx->shouldEngage) {
+        scheduleTelemetryReport();
     }
     atomic_store_explicit(&sg_applyState, tx->status == noErr ? EeveeSpeedPitchApplyStateApplied : EeveeSpeedPitchApplyStateFailed, memory_order_release);
     atomic_store_explicit(&sg_lastError, tx->status, memory_order_release);

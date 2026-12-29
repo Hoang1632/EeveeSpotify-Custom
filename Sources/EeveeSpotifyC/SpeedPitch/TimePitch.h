@@ -120,6 +120,7 @@ typedef struct {
 typedef struct {
     EeveeCachedUnit slots[kEeveeUnitCacheSlots];
     uint64_t clock;
+    uint64_t hits, misses, evictions;
 } EeveeTimePitchCache;
 
 // Returns a healthy cached unit matching (pull, rate, channels, formatFlags) and updates its LRU timestamp, or NULL.
@@ -132,6 +133,8 @@ void EeveeTimePitchCacheTouch(EeveeTimePitchCache *cache, const EeveeTimePitch *
 EeveeTimePitch *EeveeTimePitchCacheStoreOrEvict(EeveeTimePitchCache *cache, EeveeTimePitch *newUnit,
                                                 bool pull, double rate, UInt32 channels, UInt32 formatFlags,
                                                 const EeveeTimePitch *otherActive);
+// Returns number of currently occupied AudioUnit cache slots (0..kEeveeUnitCacheSlots).
+int EeveeTimePitchCacheActiveCount(const EeveeTimePitchCache *cache);
 // Disposes all cached units (control thread only after confirming zero active renders).
 void EeveeTimePitchCacheDisposeAll(EeveeTimePitchCache *cache);
 
@@ -159,3 +162,24 @@ bool EeveeRenderGateTrySwitchMusic(EeveeRenderGate *gate, int nextIndex, int max
 // it is musicIndex) is confirmed idle; returns false on quiesce timeout so caller defers without premature dispose.
 bool EeveeRenderGateRequestDispose(EeveeRenderGate *gate, int outputIndex);
 bool EeveeRenderGateTryCompleteDispose(EeveeRenderGate *gate, int outputIndex, int maxPolls, unsigned int pollUs);
+
+// 5. Wait-Free Render Callback Latency Profiler (zero alloc, zero lock; computes p50/p99/p99.9/max off render thread).
+enum { kEeveeProfilerBuckets = 18 };
+
+typedef struct {
+    atomic_uint_fast64_t buckets[kEeveeProfilerBuckets];
+    atomic_uint_fast64_t totalCallbacks;
+    atomic_uint_fast64_t overBudgetCallbacks;
+    atomic_uint_fast64_t maxElapsedUs;
+    atomic_uint_fast64_t maxLoadPermille;        // 1000 = 100.0% of buffer deadline budget
+} EeveeRenderProfiler;
+
+typedef struct {
+    uint64_t totalCallbacks;
+    uint64_t overBudgetCallbacks;
+    uint32_t p50Us, p99Us, p999Us, maxUs;
+    double maxLoadPercent;
+} EeveeRenderProfilerSnapshot;
+
+void EeveeRenderProfilerRecord(EeveeRenderProfiler *prof, uint64_t elapsedUs, uint64_t budgetUs);
+EeveeRenderProfilerSnapshot EeveeRenderProfilerRead(const EeveeRenderProfiler *prof);

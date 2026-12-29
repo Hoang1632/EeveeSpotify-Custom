@@ -1,4 +1,5 @@
 import CoreText
+import EeveeSpotifyC
 import UIKit
 
 // the Speed & pitch row in the player's ⋯ menu, which opens in place onto the sliders. it's the menu table's
@@ -146,11 +147,13 @@ final class SpeedPitchMenuView: UIView {
         let upX = width - margin - stepSize
         pitchUpButton.frame = CGRect(x: upX, y: y + 4 + (labelHeight - stepSize) / 2, width: stepSize, height: stepSize)
         pitchUpButton.layer.cornerRadius = stepSize / 2
-        let valueTextWidth = max(44, min(pitchValue.sizeThatFits(CGSize(width: width * 0.45, height: labelHeight)).width + 6,
-                                         upX - (margin + pitchNameWidth + stepSize + 3 * stepGap)))
+        let maxValueWidth = max(0, upX - (margin + pitchNameWidth + stepSize + 3 * stepGap))
+        let fittedValueWidth = max(44, pitchValue.sizeThatFits(CGSize(width: width * 0.45, height: labelHeight)).width + 6)
+        let valueTextWidth = min(fittedValueWidth, maxValueWidth)
         let valueX = upX - stepGap - valueTextWidth
         pitchValue.frame = CGRect(x: valueX, y: y + 4, width: valueTextWidth, height: labelHeight)
-        pitchDownButton.frame = CGRect(x: valueX - stepGap - stepSize, y: y + 4 + (labelHeight - stepSize) / 2, width: stepSize, height: stepSize)
+        pitchDownButton.frame = CGRect(x: max(margin + pitchNameWidth + stepGap, valueX - stepGap - stepSize),
+                                       y: y + 4 + (labelHeight - stepSize) / 2, width: stepSize, height: stepSize)
         pitchDownButton.layer.cornerRadius = stepSize / 2
         pitchSlider.frame = CGRect(x: margin, y: y + labelHeight + 6, width: width - 2 * margin, height: 36)
         pitchSlider.layoutIfNeeded()
@@ -445,6 +448,9 @@ final class SpeedPitchMenuView: UIView {
         button.setTitleColor(Self.primary.withAlphaComponent(0.4), for: .highlighted)
         button.setTitleColor(Self.primary, for: .disabled)
         button.contentHorizontalAlignment = .right
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.75
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
         button.addTarget(self, action: reset, for: .touchUpInside)
         button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
         button.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "speed_pitch_type".localized) { [weak self, weak button] _ in
